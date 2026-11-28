@@ -18,7 +18,7 @@ INTEL_PORT = 8006
 # Cambios frente al ninfer-serve anterior: la API exige auth bearer
 # (--api-key del contenedor) y los logs van a stdout del contenedor (ya no
 # hay /tmp/serve.log en su interior).
-NINFER_NAME = 'ninfer-serve-asha-prod'
+NINFER_NAME = 'ninfer-serve-asha'
 NINFER_API = 'http://127.0.0.1:8090'
 NINFER_API_KEY = 'ninfer'
 VLLM_NAME = 'vllm-1cat'
