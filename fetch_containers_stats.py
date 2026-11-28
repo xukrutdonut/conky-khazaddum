@@ -14,7 +14,13 @@ import re
 DAT_FILE = '/tmp/conky_containers.dat'
 INTERVAL = 5          # poll cada 5s
 INTEL_PORT = 8006
-NINFER_NAME = 'ninfer-serve'
+# Contenedor asha-ninfer (imagen ninfer-asha) sirviendo :8090 en red host.
+# Cambios frente al ninfer-serve anterior: la API exige auth bearer
+# (--api-key del contenedor) y los logs van a stdout del contenedor (ya no
+# hay /tmp/serve.log en su interior).
+NINFER_NAME = 'ninfer-serve-asha-prod'
+NINFER_API = 'http://127.0.0.1:8090'
+NINFER_API_KEY = 'ninfer'
 VLLM_NAME = 'vllm-1cat'
 VLLM_PORT = 8001
 
@@ -104,11 +110,13 @@ def parse_dur(txt):
 
 
 def log_ts(line):
-    m = re.match(r'(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)', line)
+    # El build asha-ninfer antepone '[YYYY-MM-DD HH:MM:SS.mmm]'; el clasico
+    # servia 'YYYY-MM-DD HH:MM:SS' al inicio de linea. Buscar la fecha en
+    # cualquier posicion cubre ambos. Es el ts del log (UTC; host en CET).
+    m = re.search(r'(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)', line)
     if not m:
         return 0.0
     try:
-        # serve.log del contenedor ninfer escribe en UTC (host en CET):
         return calendar.timegm(time.strptime(m.group(1), '%Y-%m-%d %H:%M:%S'))
     except Exception:
         return 0.0
@@ -120,12 +128,16 @@ def alpha_prefix(word):
 
 
 def read_ninfer_log():
-    """Ultimos 256 KB de serve.log del contenedor (una sola lectura por ciclo)."""
+    """Ultimos 256 KB del log del contenedor asha-ninfer (una lectura por ciclo).
+
+    El build asha-ninfer ya no escribe /tmp/serve.log dentro del contenedor:
+    los logs van a su stdout/stderr, asi que se leen con `docker logs`.
+    """
     try:
         r = subprocess.run(
-            ['docker', 'exec', 'ninfer-serve', 'tail', '-c', '262144', '/tmp/serve.log'],
+            ['docker', 'logs', NINFER_NAME, '--tail', '5000'],
             capture_output=True, text=True, timeout=8)
-        return r.stdout or ''
+        return ((r.stdout or '') + (r.stderr or ''))[-262144:]
     except Exception:
         return ''
 
@@ -190,7 +202,7 @@ def abbrev_req(line, force=False):
     para la ultima peticion, siempre visible. force=False: solo destacadas
     (grande/lenta/no-stop); las normales devuelven '' para no saturar."""
     ts = ''
-    m = re.match(r'\d{4}-\d{2}-\d{2} (\d{2}:\d{2}:\d{2})', line)
+    m = re.search(r'\d{4}-\d{2}-\d{2} (\d{2}:\d{2}:\d{2})', line)
     if m:
         ts = m.group(1)[3:]  # mm:ss
     if ' done | openai' in line:
@@ -231,7 +243,7 @@ def abbrev_resumen(line):
     pre = re.search(r'prefill ([\d.]+k?) tok/s', line)
     dec = re.search(r'decode ([\d.]+k?) tok/s', line)
     ts = ''
-    m = re.match(r'\d{4}-\d{2}-\d{2} (\d{2}:\d{2}:\d{2})', line)
+    m = re.search(r'\d{4}-\d{2}-\d{2} (\d{2}:\d{2}:\d{2})', line)
     if m:
         ts = m.group(1)[3:]  # mm:ss
     bits = []
@@ -404,12 +416,14 @@ def docker_status(name):
     return False, 'not-found'
 
 
-def http_get_json(url, timeout=3):
+def http_get_json(url, timeout=3, bearer=None):
     try:
-        r = subprocess.run(
-            ['curl', '-s', '--max-time', str(timeout), url],
-            capture_output=True, text=True, timeout=timeout + 2
-        )
+        cmd = ['curl', '-s', '--max-time', str(timeout)]
+        if bearer:
+            # auth bearer: la API del contenedor asha-ninfer lo exige
+            cmd += ['-H', 'Authorization: Bearer %s' % bearer]
+        cmd.append(url)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 2)
         if r.returncode == 0 and r.stdout.strip():
             return json.loads(r.stdout.strip())
     except Exception:
@@ -584,7 +598,7 @@ def collect_ninfer():
     ctx = ''
     swap_list = []
     try:
-        cfg = http_get_json('http://127.0.0.1:8090/v1/models')
+        cfg = http_get_json(f'{NINFER_API}/v1/models', bearer=NINFER_API_KEY)
         if isinstance(cfg, dict):
             data = cfg.get('data') or []
             # estado por modelo (orden del router) para los carriles de swap
