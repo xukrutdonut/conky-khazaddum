@@ -364,7 +364,9 @@ def emit_vllm_console(lines, text, vllm):
         bits = []
         if ge:
             bits.append(f'decode {fmt_tokrate(ge.group(1))} tok/s')
-        if pr:
+        if pr and float(pr.group(1)) > 0:
+            # prefill solo cuando hay prefill real (con cache de prefijo el
+            # 'Avg prompt throughput' se queda a 0 y no informa)
             bits.append(f'prefill {fmt_tokrate(pr.group(1))} tok/s')
         if ru:
             bits.append(f'run {ru.group(1)}')
@@ -871,8 +873,10 @@ def build_dat(intel, ninfer, vllm):
     # log; si no, de la de ninfer.
     if vllm['running']:
         emit_vllm_console(lines, read_vllm_log(), vllm)
+        lines.append('CONSOLE_SRC:vllm')
     else:
         emit_console(lines, text)
+        lines.append('CONSOLE_SRC:ninfer')
 
     lines.append(f"VLLM_RUNNING:{1 if vllm['running'] else 0}")
     lines.append(f"VLLM_STATUS:{vllm['status']}")

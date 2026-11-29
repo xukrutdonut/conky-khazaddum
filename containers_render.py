@@ -139,17 +139,19 @@ def fmt_age(sec):
 
 
 def console_section(data):
-    """Consola de actividad en vivo de ninfer (ultimas lineas de serve.log).
-    Cabeza: reloj de cuadraditos de capacidad fija (slots de concurrencia),
-    relleno = procesos en curso, vacio = slot libre."""
+    """Consola de actividad en vivo del motor activo en la V100 (ninfer o
+    1cat/vllm, segun CONSOLE_SRC). Cabeza: reloj de cuadraditos de capacidad
+    fija (slots de concurrencia), relleno = procesos en curso, vacio = slot libre."""
     try:
         n = int(data.get('CONSOLE_COUNT', '0') or 0)
     except ValueError:
         return
     if not n:
         return
+    src = data.get('CONSOLE_SRC', 'ninfer')
+    titulo = 'vllm (1cat)' if src == 'vllm' else 'ninfer'
     print()
-    print("${color4}── Consola ninfer ──${color}")
+    print(f"${{color4}}── Consola {titulo} ──${{color}}")
     # Reloj de cuadraditos: 4 slots de concurrencia (max-concurrency del router).
     CAP = 4
     try:
