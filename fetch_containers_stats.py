@@ -325,6 +325,73 @@ def emit_console(lines, text):
     lines.append(f'CONSOLE_RUN:{run}')
 
 
+def read_vllm_log():
+    """Ultimos 256 KB del stdout/stderr del contenedor vllm-1cat (por ciclo)."""
+    try:
+        r = subprocess.run(
+            ['docker', 'logs', VLLM_NAME, '--tail', '5000'],
+            capture_output=True, text=True, timeout=8)
+        return ((r.stdout or '') + (r.stderr or ''))[-262144:]
+    except Exception:
+        return ''
+
+
+def emit_vllm_console(lines, text, vllm):
+    """CONSOLE* desde el log de vLLM, usado cuando 1cat es el motor activo en
+    la V100 (ninfer y vllm no coexisten: solo corre uno).
+
+    vLLM escribe cada ~10s un resumen del estilo
+    'Engine 000: Avg prompt throughput: 69.4 tokens/s, Avg generation
+    throughput: 27.3 tokens/s, Running: 1 reqs, Waiting: 0 reqs, GPU KV cache
+    usage: 26.2%'. Emite las mismas claves CONSOLE* que la consola de ninfer
+    para que el render no distinga origen. Se deduplican resumenes identicos
+    (el engine repite el mismo ritmo cuando no hay actividad nueva).
+    """
+    out = []
+    seen = set()
+    for raw in reversed(text.splitlines()):
+        if 'Avg prompt throughput' not in raw:
+            continue
+        ge = re.search(r'Avg generation throughput: ([\d.]+) tokens/s', raw)
+        pr = re.search(r'Avg prompt throughput: ([\d.]+) tokens/s', raw)
+        ru = re.search(r'Running: (\d+) reqs', raw)
+        wa = re.search(r'Waiting: (\d+) reqs', raw)
+        kv = re.search(r'GPU KV cache usage: ([\d.]+)%', raw)
+        ts = ''
+        m = re.search(r'\d{2}-\d{2} (\d{2}:\d{2}:\d{2})', raw)
+        if m:
+            ts = m.group(1)[3:]  # mm:ss
+        bits = []
+        if ge:
+            bits.append(f'decode {fmt_tokrate(ge.group(1))} tok/s')
+        if pr:
+            bits.append(f'prefill {fmt_tokrate(pr.group(1))} tok/s')
+        if ru:
+            bits.append(f'run {ru.group(1)}')
+        if wa:
+            bits.append(f'wait {wa.group(1)}')
+        if kv:
+            bits.append(f'kv {float(kv.group(1)):.0f}%')
+        if ts:
+            bits.append(f'[{ts}]')
+        if not bits:
+            continue
+        # dedupe por valores; asi no se repiten resumenes identicos consecutivos
+        sig = (ge.group(1) if ge else '', pr.group(1) if pr else '',
+               ru.group(1) if ru else '', kv.group(1) if kv else '')
+        if sig in seen:
+            continue
+        seen.add(sig)
+        out.append(' · '.join(bits))
+        if len(seen) >= 10:
+            break
+    out.reverse()  # cronologico (el mas reciente abajo, como el de ninfer)
+    lines.append(f'CONSOLE_COUNT:{len(out)}')
+    for i, ab in enumerate(out):
+        lines.append(f'CONSOLE{i}_T:thr')
+        lines.append(f'CONSOLE{i}_L:{ab}')
+    lines.append(f"CONSOLE_RUN:{int(vllm.get('n_running', 0))}")
+
 
 def emit_loads(lines, ninfer, text):
     """LOAD*: estado por modelo + duracion de su ultima carga + swap en curso.
@@ -799,7 +866,13 @@ def build_dat(intel, ninfer, vllm):
     gpu_hist(lines, intel, ninfer, vllm)
     text = read_ninfer_log()
     emit_loads(lines, ninfer, text)
-    emit_console(lines, text)
+    # Consola: refleja el motor activo en la V100. vLLM (1cat) y ninfer no
+    # coexisten (solo corre uno): si 1cat esta arriba, la consola sale de su
+    # log; si no, de la de ninfer.
+    if vllm['running']:
+        emit_vllm_console(lines, read_vllm_log(), vllm)
+    else:
+        emit_console(lines, text)
 
     lines.append(f"VLLM_RUNNING:{1 if vllm['running'] else 0}")
     lines.append(f"VLLM_STATUS:{vllm['status']}")
