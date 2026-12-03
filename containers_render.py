@@ -239,13 +239,13 @@ def render():
             if names:
                 print(f"${{color1}}Disponibles: ${{color}}{', '.join(names)}${{color}}")
 
-    # ══════════ Ninfer — V100 :8090 ══════════
+    # ══════════ RustingStrata — V100 :8080 ══════════
     print()
-    print("${color4}── Ninfer — NVIDIA V100 ──${color}")
+    print("${color4}── RustingStrata — NVIDIA V100 ──${color}")
     running = data.get('NINFER_RUNNING', '0') == '1'
     if not running:
         print(f"${{color3}}Estado: {data.get('NINFER_STATUS', 'unknown')}${{color}}")
-        print("${color1}:8090${color}  ${color3}DETENIDO${color}")
+        print("${color1}:8080${color}  ${color3}DETENIDO${color}")
     else:
         cpu = float(data.get('NINFER_CPU', '0'))
         mem_u = float(data.get('NINFER_MEM_USED', '0'))
@@ -258,7 +258,7 @@ def render():
         # Estado general
         status_text = data.get('NINFER_HEALTH', 'ready')
         sc = 'color2' if status_text == 'ready' else 'color5'
-        print(f"${{color1}}Estado: ${{{sc}}}{status_text}${{color}}  ${{color1}}:8090${{color}}")
+        print(f"${{color1}}Estado: ${{{sc}}}{status_text}${{color}}  ${{color1}}:8080${{color}}")
         
         # Modelo cargado y cuantos workers
         model = data.get('NINFER_MODEL', '?')

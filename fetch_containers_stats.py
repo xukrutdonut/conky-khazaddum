@@ -18,9 +18,9 @@ INTEL_PORT = 8006
 # Cambios frente al ninfer-serve anterior: la API exige auth bearer
 # (--api-key del contenedor) y los logs van a stdout del contenedor (ya no
 # hay /tmp/serve.log en su interior).
-NINFER_NAME = 'ninfer-serve-asha'
-NINFER_API = 'http://127.0.0.1:8090'
-NINFER_API_KEY = 'ninfer'
+NINFER_NAME = 'rs-serve'
+NINFER_API = 'http://127.0.0.1:8080'
+NINFER_API_KEY = ''
 VLLM_NAME = 'vllm-1cat'
 VLLM_PORT = 8001
 
@@ -670,39 +670,30 @@ def collect_ninfer():
         cfg = http_get_json(f'{NINFER_API}/v1/models', bearer=NINFER_API_KEY)
         if isinstance(cfg, dict):
             data = cfg.get('data') or []
-            # estado por modelo (orden del router) para los carriles de swap
+            # RustingStrata (OpenAI plano): el modelo REALMENTE cargado lleva
+            # meta.n_ctx; los ids sin meta son presets del --models-dir. Señal
+            # de residente = meta.n_ctx presente.
             for entry in data:
                 if isinstance(entry, dict) and entry.get('id'):
-                    val = (entry.get('status') or {}).get('value')
-                    swap_list.append((entry['id'], str((entry.get('status') or {}).get('value') or 'unloaded')))
+                    meta = entry.get('meta') or {}
+                    loaded = meta.get('n_ctx') is not None
+                    swap_list.append((entry['id'], 'loaded' if loaded else 'unloaded'))
             chosen = None
-            # 1) preferir el que esté realmente cargado (loaded/ready/running)
+            # 1) preferir el que esté realmente cargado (meta.n_ctx presente)
             for entry in data:
                 if not isinstance(entry, dict):
                     continue
-                st = entry.get('status') or {}
-                if st.get('value') in ('loaded', 'ready', 'running'):
+                if (entry.get('meta') or {}).get('n_ctx') is not None:
                     chosen = entry
                     break
-            # 2) si todos están unloaded (VRAM liberada en idle), usar el 1º
-            #    del router para no dejar el panel en blanco.
+            # 2) si ninguno está cargado (idle), usar el 1º por no dejar el
+            #    panel en blanco.
             if chosen is None and data and isinstance(data[0], dict):
                 chosen = data[0]
             if chosen is not None:
-                st = chosen.get('status') or {}
                 model = chosen.get('id', '')
-                args = st.get('args') or []
-                # --max-context N  y  --max-concurrency N  vienen en args
-                try:
-                    ai = args.index('--max-context')
-                    ctx = args[ai + 1] if ai + 1 < len(args) else '0'
-                except ValueError:
-                    pass
-                try:
-                    ai = args.index('--max-concurrency')
-                    workers = int(args[ai + 1]) if ai + 1 < len(args) else 0
-                except ValueError:
-                    pass
+                meta = chosen.get('meta') or {}
+                ctx = str(meta.get('n_ctx') or '')
     except Exception:
         pass
 
