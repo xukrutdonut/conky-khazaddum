@@ -3,7 +3,6 @@
 Monitoriza el uso de GPU para Intel y el contenedor ninfer-serve para el V100.
 Escribe /tmp/conky_containers.dat para que containers_render.py lo lea.
 """
-import calendar
 import json
 import os
 import subprocess
@@ -536,17 +535,6 @@ def model_disk_size_mb(name, _cache={}):
     except Exception: pass
     _cache[name] = total / (1024 * 1024)
     return _cache[name]
-
-
-def parse_mem(s):
-    m = re.search(r"([0-9.]+)\s*([KMGT]?B)", s)
-    if not m: return 0.0
-    v = float(m.group(1))
-    u = m.group(2).upper()
-    if u.startswith('K'): v /= 1024
-    elif u.startswith('G'): v *= 1024
-    elif u.startswith('T'): v *= 1024**2
-    return v
 
 
 def read_v100_gpu_stats():
