@@ -267,15 +267,22 @@ def abbrev_req(line, force=False):
 
 def abbrev_resumen(line):
     """Resumen de throughput (cada 5s): prefill + decode, hora al final.
-    'en curso' se omite: el reloj de cuadraditos de la cabecera ya lo muestra."""
-    pre = re.search(r'prefill ([\d.]+k?) tok/s', line)
+    'en curso' se omite: el reloj de cuadraditos de la cabecera ya lo muestra.
+
+    El 'prefill N tok/s' del motor es tokens prefilled / 5 s de VENTANA, no el
+    ritmo real: con cache de prefijo solo entran ~100-300 tokens nuevos y el
+    burst dura una fraccion del ciclo, asi que salia 30-40 tok/s mientras el
+    TTFT era de 0,5 s (ritmo real 200-1900 tok/s, el que da la linea 'done').
+    Por eso aqui se pinta el CONTADOR de tokens prefilled, que no engana.
+    """
+    pre = re.search(r'prefill [\d.]+k? tok/s \(([\d.]+k?) tok\)', line)
     dec = re.search(r'decode ([\d.]+k?) tok/s', line)
     ts = ''
     m = re.search(r'\d{4}-\d{2}-\d{2} (\d{2}:\d{2}:\d{2})', line)
     if m:
         ts = m.group(1)[3:]  # mm:ss
     bits = []
-    if pre: bits.append(f'prefill {fmt_tokrate(pre.group(1))} tok/s')
+    if pre: bits.append(f'prefill {fmt_tokrate(pre.group(1))} tok')
     if dec: bits.append(f'decode {fmt_tokrate(dec.group(1))} tok/s')
     if ts: bits.append(f'[{ts}]')
     return ' · '.join(bits)
