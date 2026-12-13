@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Render para Conky: estado de los motores de inferencia locales
-(contenedor OpenVINO de Intel Arc + contenedor ninfer-serve en V100)."""
+(OVMS en la iGPU Intel Arc + NInfer en la V100)."""
 import os
 import re
 import time
@@ -139,19 +139,17 @@ def fmt_age(sec):
 
 
 def console_section(data):
-    """Consola de actividad en vivo del motor activo en la V100 (ninfer o
-    1cat/vllm, segun CONSOLE_SRC). Cabeza: reloj de cuadraditos de capacidad
-    fija (slots de concurrencia), relleno = procesos en curso, vacio = slot libre."""
+    """Consola de actividad en vivo de NInfer (unico motor de la V100).
+    Cabeza: reloj de cuadraditos de capacidad fija (slots de concurrencia),
+    relleno = procesos en curso, vacio = slot libre."""
     try:
         n = int(data.get('CONSOLE_COUNT', '0') or 0)
     except ValueError:
         return
     if not n:
         return
-    src = data.get('CONSOLE_SRC', 'ninfer')
-    titulo = 'vllm (1cat)' if src == 'vllm' else 'ninfer'
     print()
-    print(f"${{color4}}── Consola {titulo} ──${{color}}")
+    print("${color4}── Consola ninfer ──${color}")
     # Reloj de cuadraditos: 4 slots de concurrencia (max-concurrency del router).
     CAP = 4
     try:
@@ -239,72 +237,54 @@ def render():
             if names:
                 print(f"${{color1}}Disponibles: ${{color}}{', '.join(names)}${{color}}")
 
-    # ══════════ RustingStrata — V100 :8080 ══════════
+    # ══════════ NInfer — V100 :8090 ══════════
     print()
-    print("${color4}── RustingStrata — NVIDIA V100 ──${color}")
+    print("${color4}── Ninfer — NVIDIA V100 ──${color}")
     running = data.get('NINFER_RUNNING', '0') == '1'
     if not running:
         print(f"${{color3}}Estado: {data.get('NINFER_STATUS', 'unknown')}${{color}}")
-        print("${color1}:8080${color}  ${color3}DETENIDO${color}")
+        print("${color1}:8090${color}  ${color3}DETENIDO${color}")
     else:
-        cpu = float(data.get('NINFER_CPU', '0'))
-        mem_u = float(data.get('NINFER_MEM_USED', '0'))
-        mem_t = float(data.get('NINFER_MEM_TOTAL', '0'))
-        n_workers = int(data.get('NINFER_WORKERS', '0'))
-        kv_cache = float(data.get('NINFER_KV_CACHE_PCT', '0'))
-        total_vram = float(data.get('NINFER_VRAM_TOTAL', '0'))
-        used_vram = float(data.get('NINFER_VRAM_USED', '0'))
-        
-        # Estado general
-        status_text = data.get('NINFER_HEALTH', 'ready')
-        sc = 'color2' if status_text == 'ready' else 'color5'
-        print(f"${{color1}}Estado: ${{{sc}}}{status_text}${{color}}  ${{color1}}:8080${{color}}")
-        
-        # Modelo cargado y cuantos workers
-        model = data.get('NINFER_MODEL', '?')
-        quant = data.get('NINFER_QUANT', '?')
-        ctx = data.get('NINFER_CTX', '0')
-        short = model if len(model) <= 30 else model[:27] + '...'
-        print(f"${{color2}}▶ {short}${{color}} ${{color1}}({quant}, ctx {ctx})${{color}}")
-        models_load_state(data)
-        print(f"${{color1}}Workers: ${{color2}}{n_workers}${{color}}  "
-              f"${{color1}}CPU: ${{color2}}{cpu}%${{color}}  "
-              f"${{color1}}RAM: ${{color2}}{mem_u/1024:.1f}/{mem_t/1024:.1f} GB${{color}}")
-        
-        # VRAM + utilización GPU de v100_stats.sh
-        gpu_util = float(data.get('NINFER_GPU_UTIL', '0'))
-        gpu_temp = int(float(data.get('NINFER_GPU_TEMP', '0')))
-        if total_vram > 0:
-            print(f"${{color1}}VRAM: ${{color2}}{used_vram:.0f}/{total_vram:.0f} GB ({kv_cache:.0f}% KV cache)${{color}}")
-        for line in gpu_panel(data, 'NINFER_GPU_UTIL', 'Uso GPU V100:', f' · {gpu_temp}°C'):
-            print(line)
+        cpu = float(data.get('NINFER_CPU', '0') or 0)
+        mem_u = float(data.get('NINFER_MEM_USED', '0') or 0)
+        mem_t = float(data.get('NINFER_MEM_TOTAL', '0') or 0)
+        kv_cache = float(data.get('NINFER_KV_CACHE_PCT', '0') or 0)
+        total_vram = float(data.get('NINFER_VRAM_TOTAL', '0') or 0)
+        used_vram = float(data.get('NINFER_VRAM_USED', '0') or 0)
+        n_run = int(float(data.get('NINFER_RUNNING_REQ', '0') or 0))
+        n_wait = int(float(data.get('NINFER_WAIT_REQ', '0') or 0))
+        gen_tps = float(data.get('NINFER_GEN_TPS', '0') or 0)
+        gpu_temp = int(float(data.get('NINFER_GPU_TEMP', '0') or 0))
 
-    # ══════════ vLLM 1Cat — V100 :8001 ══════════
-    print()
-    print("${color4}── vLLM 1Cat — NVIDIA V100 ──${color}")
-    running = data.get('VLLM_RUNNING', '0') == '1'
-    if not running:
-        print(f"${{color3}}Estado: {data.get('VLLM_STATUS', 'unknown')}${{color}}")
-        print("${color1}:8001${color}  ${color3}DETENIDO${color}")
-    else:
-        model = data.get('VLLM_MODEL', '?')
-        short = model if len(model) <= 30 else model[:27] + '...'
-        n_run = int(float(data.get('VLLM_RUNNING_REQ', '0')))
-        n_wait = int(float(data.get('VLLM_WAIT_REQ', '0')))
-        kv_pct = float(data.get('VLLM_KV_PCT', '0'))
-        gen_tps = float(data.get('VLLM_GEN_TPS', '0'))
-        total_vram = float(data.get('VLLM_VRAM_TOTAL', '0'))
-        used_vram = float(data.get('VLLM_VRAM_USED', '0'))
-        gpu_temp = int(float(data.get('VLLM_GPU_TEMP', '0')))
-        print(f"${{color2}}▶ {short}${{color}}")
-        kv_col = 'color2'
-        print(f"${{color1}}KV cache: ${{{kv_col}}}{kv_pct:.0f}%${{color}}  "
-              f"${{color1}}en curso: ${{color2}}{n_run}${{color}}  "
-              f"${{color1}}cola: ${{color2}}{n_wait}${{color}}  "
-              f"${{color1}}gen: ${{color2}}{gen_tps:.0f} t/s${{color}}")
+        print(f"${{color1}}Estado: ${{color2}}running${{color}}  ${{color1}}:8090${{color}}")
+
+        # Modelo residente: solo se pinta lo que la API/flags confirman
+        model = data.get('NINFER_MODEL', '?')
+        short = model if len(model) <= 26 else model[:23] + '...'
+        bits = []
+        quant = data.get('NINFER_QUANT', '')
+        ctx = data.get('NINFER_CTX', '')
+        mtp = data.get('NINFER_MTP', '')
+        if quant:
+            bits.append(quant)
+        if ctx:
+            bits.append(f'ctx {ctx}')
+        if mtp:
+            bits.append(f'mtp {mtp}')
+        suffix = f"({', '.join(bits)})" if bits else ''
+        print(f"${{color2}}▶ {short}${{color}} ${{color1}}{suffix}${{color}}")
+        models_load_state(data)
+        print(f"${{color1}}CPU: ${{color2}}{cpu}%${{color}}  "
+              f"${{color1}}RAM: ${{color2}}{mem_u/1024:.1f}/{mem_t/1024:.1f} GB${{color}}")
+
+        # Actividad (gauges de /metrics) + VRAM de v100_stats.sh
+        print(f"${{color1}}KV ${{color2}}{kv_cache:.0f}%${{color}}  "
+              f"${{color1}}en curso ${{color2}}{n_run}${{color}}  "
+              f"${{color1}}cola ${{color2}}{n_wait}${{color}}  "
+              f"${{color1}}gen ${{color2}}{gen_tps:.0f} t/s${{color}}")
         if total_vram > 0:
             print(f"${{color1}}VRAM: ${{color2}}{used_vram:.0f}/{total_vram:.0f} GB${{color}}")
-        for line in gpu_panel(data, 'VLLM_GPU_UTIL', 'Uso GPU vLLM:', f' · {gpu_temp}°C'):
+        for line in gpu_panel(data, 'NINFER_GPU_UTIL', 'Uso GPU V100:', f' · {gpu_temp}°C'):
             print(line)
 
     console_section(data)

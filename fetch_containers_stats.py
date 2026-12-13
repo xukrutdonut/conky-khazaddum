@@ -14,20 +14,15 @@ import re
 DAT_FILE = '/tmp/conky_containers.dat'
 INTERVAL = 5          # poll cada 5s
 INTEL_PORT = 8006
-# Contenedor asha-ninfer (imagen ninfer-asha) sirviendo :8090 en red host.
-# Cambios frente al ninfer-serve anterior: la API exige auth bearer
-# (--api-key del contenedor) y los logs van a stdout del contenedor (ya no
-# hay /tmp/serve.log en su interior).
-NINFER_NAME = 'rs-serve'
-NINFER_API = 'http://127.0.0.1:8080'
-NINFER_API_KEY = ''
-VLLM_NAME = 'vllm-1cat'
-VLLM_PORT = 8001
-
-# --- contadores previos para derivar tok/s del /metrics de vLLM ---
-# (generation_tokens_total es un contador de vida de la instancia; el daemon
-# guarda el ultimo valor + su timestamp para calcular el ritmo de decode)
-_vllm_prev = {}
+# NInfer en la V100: binario ninfer-all servido por la unidad systemd --user
+# ninfer-qwen4.service (ya NO es un contenedor docker). La API OpenAI vive en
+# :8090 y exige bearer (--api-key del ExecStart); /metrics publica Prometheus
+# con prefijo llamacpp: y /stats el detalle de capacidad/KV.
+NINFER_UNIT = 'ninfer-qwen4.service'
+NINFER_PROC = 'ninfer-serve'
+NINFER_PORT = 8090
+NINFER_API = f'http://127.0.0.1:{NINFER_PORT}'
+NINFER_API_KEY = os.environ.get('NINFER_API_KEY', 'ninfer')
 
 # --- histórico persistido (revive del commit c61f97c; se perdió en a90bd83) ---
 # 180 muestras x 5 s = 15 min; se agrega por máximos a SPARK_W columnas para que
@@ -110,14 +105,15 @@ def parse_dur(txt):
 
 
 def log_ts(line):
-    # El build asha-ninfer antepone '[YYYY-MM-DD HH:MM:SS.mmm]'; el clasico
-    # servia 'YYYY-MM-DD HH:MM:SS' al inicio de linea. Buscar la fecha en
-    # cualquier posicion cubre ambos. Es el ts del log (UTC; host en CET).
+    # Timestamps del log de ninfer: 'YYYY-MM-DD HH:MM:SS.mmm' (formato que
+    # escribe el propio binario y que journalctl -o cat conserva). Son hora
+    # LOCAL del host (verificado contra `date`), asi que se convierten con
+    # mktime; con timegm los "hace" salian desviados una hora.
     m = re.search(r'(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)', line)
     if not m:
         return 0.0
     try:
-        return calendar.timegm(time.strptime(m.group(1), '%Y-%m-%d %H:%M:%S'))
+        return time.mktime(time.strptime(m.group(1), '%Y-%m-%d %H:%M:%S'))
     except Exception:
         return 0.0
 
@@ -128,16 +124,18 @@ def alpha_prefix(word):
 
 
 def read_ninfer_log():
-    """Ultimos 256 KB del log del contenedor asha-ninfer (una lectura por ciclo).
+    """Ultimos ~256 KB del log de ninfer (una lectura por ciclo).
 
-    El build asha-ninfer ya no escribe /tmp/serve.log dentro del contenedor:
-    los logs van a su stdout/stderr, asi que se leen con `docker logs`.
+    El motor corre como unidad systemd --user, asi que el log sale del journal
+    en vez de `docker logs`. Con -o cat se conservan las lineas tal cual las
+    escribe el binario (con su propio timestamp local).
     """
     try:
         r = subprocess.run(
-            ['docker', 'logs', NINFER_NAME, '--tail', '5000'],
+            ['journalctl', '--user', '-u', NINFER_UNIT, '-n', '4000',
+             '--no-pager', '-o', 'cat'],
             capture_output=True, text=True, timeout=8)
-        return ((r.stdout or '') + (r.stderr or ''))[-262144:]
+        return (r.stdout or '')[-262144:]
     except Exception:
         return ''
 
@@ -196,6 +194,16 @@ def fmt_tokrate(x):
     return f'{v:.0f}'
 
 
+def fmt_tok(n):
+    """987 / 48.2k / 1.03M (cifras de tokens en la consola, columna estrecha)."""
+    n = int(n)
+    if n >= 1_000_000:
+        return f'{n/1_000_000:.2f}M'
+    if n >= 1000:
+        return f'{n/1000:.1f}k'
+    return str(n)
+
+
 def abbrev_req(line, force=False):
     """Linea de peticion individual con identidad + motivo.
     force=True: formatea cualquier peticion (incluso corta/stop token) -> se usa
@@ -206,8 +214,9 @@ def abbrev_req(line, force=False):
     if m:
         ts = m.group(1)[3:]  # mm:ss
     if ' done | openai' in line:
-        pr = re.search(r'prompt (\d+)', line)
-        op = re.search(r'output (\d+)', line)
+        # ninfer separa miles con coma ('prompt 68,812'): limpiar antes de int()
+        pr = re.search(r'prompt ([\d,]+)', line)
+        op = re.search(r'output ([\d,]+)', line)
         tot = re.search(r'total ([0-9.]+) ?(ms|s)', line)
         dec = re.search(r'decode ([\d.]+k?) tok/s', line)
         reason = 'stop token'
@@ -215,25 +224,45 @@ def abbrev_req(line, force=False):
         if rt:
             reason = rt.group(1).strip()
         # ---- destacado? ----
-        out_n = int(op.group(1)) if op else 0
+        pr_n = int(pr.group(1).replace(',', '')) if pr else 0
+        op_n = int(op.group(1).replace(',', '')) if op else 0
+        out_n = op_n
         tot_s = 0.0
         if tot:
             tot_s = float(tot.group(1)) * (1.0 if tot.group(2) == 's' else 0.001)
-        crit = (out_n >= 400) or (tot_s >= 4.0) or (reason != 'stop token')
+        crit = (out_n >= 400) or (tot_s >= 4.0) or any(
+            w in reason for w in ('limit', 'error', 'timeout', 'cancel', 'abort', 'disconnect'))
         if not force and not crit:
             return ''  # peticion normal: solo visible si force (ultima)
-        tok = f'{pr.group(1) if pr else "?"}->{op.group(1) if op else "?"} tok'
-        total = ''
-        if tot:
-            total = f'{tot.group(1)}{"ms" if tot.group(2)=="ms" else "s"}'
+        head = f'ID {m_req(line)}'
+        toks = f'{fmt_tok(pr_n) if pr else "?"}->{fmt_tok(op_n) if op else "?"}'
+        total = f'{tot.group(1)}{"ms" if tot.group(2) == "ms" else "s"}' if tot else ''
         rate = f'{fmt_tokrate(dec.group(1))} tok/s' if dec else ''
-        bits = ' · '.join(x for x in (tok, total, rate) if x)
-        extra = reason if reason != 'stop token' else ''
-        parts = [f"ID {m_req(line)}", bits]
-        if extra:
-            parts.append(extra)
-        parts.append(f"[{ts or '?'}]")
-        return ' · '.join(parts)
+        # 'tool calls' es el cierre normal de las peticiones del agente: no es
+        # motivo que merezca etiqueta (solo los cierres anormales).
+        extra = reason if reason not in ('stop token', 'tool calls') else ''
+        stamp = f'[{ts or "?"}]'
+        # Presupuesto: 48 chars utiles de columna. Se intenta con unidad,
+        # ritmo y motivo; si no cabe se sacrifica primero la unidad 'tok',
+        # luego el ritmo y por ultimo el motivo (el tiempo va siempre).
+        best = None
+        for with_rate in (True, False):
+            for unit in (' tok', ''):
+                parts = [head, toks + unit]
+                if total:
+                    parts.append(total)
+                if with_rate and rate:
+                    parts.append(rate)
+                if extra:
+                    parts.append(extra)
+                parts.append(stamp)
+                txt = ' · '.join(parts)
+                if len(txt) <= 48:
+                    best = txt
+                    break
+            if best:
+                break
+        return best or ' · '.join([head, toks, stamp])
     return ''
 
 
@@ -266,9 +295,10 @@ def console_done(text, minn=3, maxx=10):
     prim, sec = [], []
     for raw in reversed(text.splitlines()):
         if 'throughput |' in raw or 'engine ready' in raw or 'loading weights' in raw:
-            ab = abbrev_resumen(raw)
-            if ab:
-                prim.append((raw, ab))
+            if len(prim) < maxx * 4:      # tope: no acumular miles de resumenes
+                ab = abbrev_resumen(raw)
+                if ab:
+                    prim.append((raw, ab))
         elif ' done |' in raw:
             if last_done is None:
                 ab = abbrev_req(raw, force=True)  # ultima: siempre visible
@@ -278,7 +308,9 @@ def console_done(text, minn=3, maxx=10):
                 ab = abbrev_req(raw)  # resto: solo si destacada
                 if ab:
                     sec.append((raw, ab))
-        if len(prim) >= maxx:
+        # No cortar antes de haber encontrado la ultima peticion completada:
+        # el buffer esta lleno de resumenes throughput y el ID se perderia.
+        if len(prim) >= maxx and last_done is not None:
             break
     entries = []
     if last_done:
@@ -323,76 +355,6 @@ def emit_console(lines, text):
                 run = int(m.group(1))
             break
     lines.append(f'CONSOLE_RUN:{run}')
-
-
-def read_vllm_log():
-    """Ultimos 256 KB del stdout/stderr del contenedor vllm-1cat (por ciclo)."""
-    try:
-        r = subprocess.run(
-            ['docker', 'logs', VLLM_NAME, '--tail', '5000'],
-            capture_output=True, text=True, timeout=8)
-        return ((r.stdout or '') + (r.stderr or ''))[-262144:]
-    except Exception:
-        return ''
-
-
-def emit_vllm_console(lines, text, vllm):
-    """CONSOLE* desde el log de vLLM, usado cuando 1cat es el motor activo en
-    la V100 (ninfer y vllm no coexisten: solo corre uno).
-
-    vLLM escribe cada ~10s un resumen del estilo
-    'Engine 000: Avg prompt throughput: 69.4 tokens/s, Avg generation
-    throughput: 27.3 tokens/s, Running: 1 reqs, Waiting: 0 reqs, GPU KV cache
-    usage: 26.2%'. Emite las mismas claves CONSOLE* que la consola de ninfer
-    para que el render no distinga origen. Se deduplican resumenes identicos
-    (el engine repite el mismo ritmo cuando no hay actividad nueva).
-    """
-    out = []
-    seen = set()
-    for raw in reversed(text.splitlines()):
-        if 'Avg prompt throughput' not in raw:
-            continue
-        ge = re.search(r'Avg generation throughput: ([\d.]+) tokens/s', raw)
-        pr = re.search(r'Avg prompt throughput: ([\d.]+) tokens/s', raw)
-        ru = re.search(r'Running: (\d+) reqs', raw)
-        wa = re.search(r'Waiting: (\d+) reqs', raw)
-        kv = re.search(r'GPU KV cache usage: ([\d.]+)%', raw)
-        ts = ''
-        m = re.search(r'\d{2}-\d{2} (\d{2}:\d{2}:\d{2})', raw)
-        if m:
-            ts = m.group(1)[3:]  # mm:ss
-        bits = []
-        if ge:
-            bits.append(f'decode {fmt_tokrate(ge.group(1))} tok/s')
-        if pr and float(pr.group(1)) > 0:
-            # prefill solo cuando hay prefill real (con cache de prefijo el
-            # 'Avg prompt throughput' se queda a 0 y no informa)
-            bits.append(f'prefill {fmt_tokrate(pr.group(1))} tok/s')
-        if ru:
-            bits.append(f'run {ru.group(1)}')
-        if wa:
-            bits.append(f'wait {wa.group(1)}')
-        if kv:
-            bits.append(f'kv {float(kv.group(1)):.0f}%')
-        if ts:
-            bits.append(f'[{ts}]')
-        if not bits:
-            continue
-        # dedupe por valores; asi no se repiten resumenes identicos consecutivos
-        sig = (ge.group(1) if ge else '', pr.group(1) if pr else '',
-               ru.group(1) if ru else '', kv.group(1) if kv else '')
-        if sig in seen:
-            continue
-        seen.add(sig)
-        out.append(' · '.join(bits))
-        if len(seen) >= 10:
-            break
-    out.reverse()  # cronologico (el mas reciente abajo, como el de ninfer)
-    lines.append(f'CONSOLE_COUNT:{len(out)}')
-    for i, ab in enumerate(out):
-        lines.append(f'CONSOLE{i}_T:thr')
-        lines.append(f'CONSOLE{i}_L:{ab}')
-    lines.append(f"CONSOLE_RUN:{int(vllm.get('n_running', 0))}")
 
 
 def emit_loads(lines, ninfer, text):
@@ -449,13 +411,12 @@ def emit_loads(lines, ninfer, text):
     hist_save()
 
 
-def gpu_hist(lines, intel, ninfer, vllm):
+def gpu_hist(lines, intel, ninfer):
     """Empuja el histórico de uso GPU y añade las filas SPARK que lee el render."""
     gu = intel.get('gpu_usage') or {}
     hist_push('INTEL_GPU_BUSY', float(gu.get('gpu_busy', 0) or 0))
     hist_push('NINFER_GPU_UTIL', float(ninfer.get('gpu_util', 0) or 0))
-    hist_push('VLLM_GPU_UTIL', float(vllm.get('gpu_util', 0) or 0))
-    for key in ('INTEL_GPU_BUSY', 'NINFER_GPU_UTIL', 'VLLM_GPU_UTIL'):
+    for key in ('INTEL_GPU_BUSY', 'NINFER_GPU_UTIL'):
         lines.append(f'{key}_SPARK:{spark(key)}')
     hist_save()
 
@@ -634,75 +595,148 @@ def read_arc_gpu_stats():
         return None
 
 
-def collect_ninfer():
-    running, status = docker_status(NINFER_NAME)
-    if not running:
-        return {'running': False, 'status': status, 'cpu': 0.0, 'mem_used': 0.0, 'mem_total': 0.0,
-                'workers': 0, 'kv_cache_pct': 0.0, 'vram_used': 0.0, 'vram_total': 0.0,
-                'gpu_util': 0.0, 'gpu_temp': 0.0,
-                'model': '', 'quant': '', 'ctx': '', 'swap': []}
-    # Fixed braces in f-string: use {{ to get a literal { in f-string
-    cmd = f'docker stats {NINFER_NAME} --no-stream --format "{{{{.CPUPerc}}|{{{{.MemUsage}}}}}}" '
-    r = subprocess.run(['bash', '-c', cmd], capture_output=True, text=True, timeout=5)
-    cpu, mem_u, mem_t = 0.0, 0.0, 0.0
-    if r.returncode == 0 and r.stdout.strip():
-        parts = r.stdout.strip().split('|')
-        if len(parts) >= 2:
-            cpu = round(float(parts[0].replace('%', '')) if parts[0] else 0.0, 1)
-            mem_u = parse_mem(parts[1])
-            mem_t = mem_u
-
-    # Leer VRAM y utilización de la V100 desde el daemon v100_stats.sh
-    v100_stats = read_v100_gpu_stats()
-    vram_used = float(v100_stats.get('MEMUSED', 0)) / 1024.0 if v100_stats else 0.0
-    vram_total = float(v100_stats.get('MEMTOTAL', 32768)) / 1024.0 if v100_stats else 0.0
-    kv_pct = float(v100_stats.get('KV_CACHE_PCT', 0)) if v100_stats else 0.0
-    v100_util = float(v100_stats.get('UTIL', 0)) if v100_stats else 0.0
-    v100_temp = float(v100_stats.get('TEMP', 0)) if v100_stats else 0.0
-
-    # Leer workers/modelo del API de ninfer (formato OpenAI /v1/models)
-    workers = 0
-    model = ''
-    quant = ''
-    ctx = ''
-    swap_list = []
+def ninfer_status():
+    """Estado del motor: unidad systemd --user + puerto de la API escuchando."""
+    state = 'unknown'
     try:
-        cfg = http_get_json(f'{NINFER_API}/v1/models', bearer=NINFER_API_KEY)
-        if isinstance(cfg, dict):
-            data = cfg.get('data') or []
-            # RustingStrata (OpenAI plano): el modelo REALMENTE cargado lleva
-            # meta.n_ctx; los ids sin meta son presets del --models-dir. Señal
-            # de residente = meta.n_ctx presente.
-            for entry in data:
-                if isinstance(entry, dict) and entry.get('id'):
-                    meta = entry.get('meta') or {}
-                    loaded = meta.get('n_ctx') is not None
-                    swap_list.append((entry['id'], 'loaded' if loaded else 'unloaded'))
-            chosen = None
-            # 1) preferir el que esté realmente cargado (meta.n_ctx presente)
-            for entry in data:
-                if not isinstance(entry, dict):
-                    continue
-                if (entry.get('meta') or {}).get('n_ctx') is not None:
-                    chosen = entry
-                    break
-            # 2) si ninguno está cargado (idle), usar el 1º por no dejar el
-            #    panel en blanco.
-            if chosen is None and data and isinstance(data[0], dict):
-                chosen = data[0]
-            if chosen is not None:
-                model = chosen.get('id', '')
-                meta = chosen.get('meta') or {}
-                ctx = str(meta.get('n_ctx') or '')
+        r = subprocess.run(['systemctl', '--user', 'is-active', NINFER_UNIT],
+                           capture_output=True, text=True, timeout=5)
+        state = (r.stdout or '').strip() or 'unknown'
     except Exception:
         pass
+    if state == 'active':
+        return (port_open(NINFER_PORT),
+                'running' if port_open(NINFER_PORT) else 'starting')
+    return False, state
 
-    return {
-        'running': True, 'status': status, 'cpu': cpu, 'mem_used': mem_u, 'mem_total': mem_t,
-        'workers': workers, 'kv_cache_pct': kv_pct, 'vram_used': vram_used, 'vram_total': vram_total,
-        'gpu_util': v100_util, 'gpu_temp': v100_temp,
-        'model': model, 'quant': quant, 'ctx': ctx, 'swap': swap_list
-    }
+
+def proc_cpu_rss(comm):
+    """(CPU %, RSS en MB) sumando los procesos con ese nombre exacto."""
+    try:
+        r = subprocess.run(['ps', '-C', comm, '-o', 'pcpu=,rss='],
+                           capture_output=True, text=True, timeout=5)
+        rows = [ln.split() for ln in (r.stdout or '').strip().splitlines() if ln.strip()]
+        cpu = round(sum(float(x[0]) for x in rows), 1)
+        rss = round(sum(int(x[1]) for x in rows) / 1024.0, 1)
+        return cpu, rss
+    except Exception:
+        return 0.0, 0.0
+
+
+def sys_mem_total_mb():
+    try:
+        with open('/proc/meminfo') as f:
+            for line in f:
+                if line.startswith('MemTotal:'):
+                    return float(line.split()[1]) / 1024.0
+    except Exception:
+        pass
+    return 0.0
+
+
+def ninfer_cmdline():
+    """argv del proceso ninfer-serve (artefacto servido y sus flags)."""
+    try:
+        pids = subprocess.run(['pgrep', '-x', NINFER_PROC], capture_output=True,
+                              text=True, timeout=4).stdout.split()
+        if pids:
+            with open('/proc/%s/cmdline' % pids[0], 'rb') as f:
+                return [a.decode('utf-8', 'replace') for a in f.read().split(b'\0') if a]
+    except Exception:
+        pass
+    return []
+
+
+def cmdline_flag(argv, flag):
+    """Valor de un flag de argv ('--draft-tokens' -> '3')."""
+    try:
+        return argv[argv.index(flag) + 1]
+    except (ValueError, IndexError):
+        return ''
+
+
+def model_artifact(argv):
+    """Ruta del .ninfer servido (primer argumento .ninfer que no sea la ngram table)."""
+    for a in argv[1:4]:
+        if a.endswith('.ninfer') and 'ngram' not in a:
+            return a
+    return ''
+
+
+def quant_from_artifact(path):
+    """'.../Qwen4-35B-A3B-UD-Q4_K_M-ninfer-v3.ninfer' -> 'Q4_K_M'."""
+    m = re.search(r'-(I?Q\d[A-Za-z0-9_]*)-', os.path.basename(path))
+    return m.group(1) if m else ''
+
+
+def collect_ninfer():
+    """Estado del motor NInfer de la V100 (unidad systemd --user, :8090).
+
+    Fuentes: `systemctl --user is-active` + `ps` para CPU/RAM del proceso,
+    /v1/models (OpenAI, bearer) para el modelo residente, /metrics (Prometheus
+    con prefijo llamacpp:) para KV cache, peticiones y ritmo, y
+    /tmp/conky_v100.dat (v100_stats.sh) para VRAM/util/temperatura de la GPU.
+    """
+    running, status = ninfer_status()
+    out = {'running': running, 'status': status,
+           'cpu': 0.0, 'mem_used': 0.0, 'mem_total': 0.0,
+           'kv_cache_pct': 0.0, 'vram_used': 0.0, 'vram_total': 0.0,
+           'gpu_util': 0.0, 'gpu_temp': 0.0,
+           'model': '', 'quant': '', 'ctx': '', 'mtp': '',
+           'n_running': 0, 'n_waiting': 0, 'gen_tps': 0.0, 'pre_tps': 0.0,
+           'swap': []}
+    if not running:
+        return out
+
+    v100 = read_v100_gpu_stats()
+    if v100:
+        out['vram_used'] = float(v100.get('MEMUSED', 0)) / 1024.0
+        out['vram_total'] = float(v100.get('MEMTOTAL', 32768)) / 1024.0
+        out['gpu_util'] = float(v100.get('UTIL', 0))
+        out['gpu_temp'] = float(v100.get('TEMP', 0))
+
+    out['cpu'], out['mem_used'] = proc_cpu_rss(NINFER_PROC)
+    out['mem_total'] = sys_mem_total_mb()
+
+    argv = ninfer_cmdline()
+    out['quant'] = quant_from_artifact(model_artifact(argv))
+    out['mtp'] = cmdline_flag(argv, '--draft-tokens')
+
+    # /v1/models: id + status.value (loaded/unloaded); el residente da el ctx
+    cfg = http_get_json(NINFER_API + '/v1/models', bearer=NINFER_API_KEY)
+    data = (cfg or {}).get('data') or []
+    chosen = None
+    for entry in data:
+        if not isinstance(entry, dict) or not entry.get('id'):
+            continue
+        val = str((entry.get('status') or {}).get('value') or 'unloaded').lower()
+        out['swap'].append((entry['id'], val))
+        if val in ('loaded', 'ready', 'running') and chosen is None:
+            chosen = entry
+    if chosen is None and data and isinstance(data[0], dict):
+        chosen = data[0]   # idle: se sigue pintando el modelo del router
+    if chosen is not None:
+        out['model'] = chosen.get('id', '')
+        meta = chosen.get('meta') or {}
+        out['ctx'] = str(meta.get('n_ctx') or chosen.get('context_length') or '')
+
+    # /metrics (llamacpp:*) -> KV cache, peticiones en curso/cola y ritmo
+    m = http_get_metrics(NINFER_API + '/metrics', prefix='llamacpp:',
+                         bearer=NINFER_API_KEY)
+    try:
+        out['kv_cache_pct'] = float(m.get('llamacpp:kv_cache_usage_ratio', 0.0)) * 100.0
+        out['n_running'] = int(float(m.get('llamacpp:requests_processing', 0)))
+        out['n_waiting'] = int(float(m.get('llamacpp:requests_deferred', 0)))
+        out['gen_tps'] = round(float(m.get('llamacpp:predicted_tokens_seconds', 0.0)), 1)
+        out['pre_tps'] = round(float(m.get('llamacpp:prompt_tokens_seconds', 0.0)), 1)
+    except (TypeError, ValueError):
+        pass
+    # Sin peticiones en curso los gauges de ritmo son la media de la ultima
+    # peticion (dato viejo): se pintan a 0 para no mostrar "gen 148 t/s" en idle.
+    if out['n_running'] == 0:
+        out['gen_tps'] = 0.0
+        out['pre_tps'] = 0.0
+    return out
 
 
 def collect_intel():
@@ -730,88 +764,48 @@ def collect_intel():
             'swap': [(m['name'], 1) for m in loaded_models]}
 
 
-def collect_vllm():
-    """Recolecta estado + metricas Prometheus del contenedor vllm-1cat (:8001).
+def http_get_metrics(url, prefix='llamacpp:', bearer=None, timeout=5):
+    """Parsea /metrics Prometheus -> dict 'nombre:completo' -> ultimo valor.
 
-    vLLM expone /metrics en formato Prometheus (prefijo vllm:) y /v1/models
-    (OpenAI). La GPU es la misma V100 que ninfer, pero vllm y ninfer NO
-    coexisten: solo corre uno a la vez, asi que la VRAM/UTIL de la V100 se
-    lee del mismo /tmp/conky_v100.dat y se atribuye al que este activo.
+    Se queda solo con las series cuyo nombre empieza por `prefix` y descarta
+    los sufijos de histograma (_bucket/_sum/_count). Para gauges vale la ultima
+    muestra; los counter (_total) los usa quien necesite calcular deltas.
     """
-    running, status = docker_status(VLLM_NAME)
-    out = {'running': running, 'status': status,
-           'model': '', 'n_running': 0, 'n_waiting': 0,
-           'kv_pct': 0.0, 'gen_tps': 0.0,
-           'vram_used': 0.0, 'vram_total': 0.0, 'gpu_util': 0.0, 'gpu_temp': 0.0}
-    if not running:
-        return out
-    vs = read_v100_gpu_stats()
-    if vs:
-        out['vram_used'] = float(vs.get('MEMUSED', 0)) / 1024.0
-        out['vram_total'] = float(vs.get('MEMTOTAL', 32768)) / 1024.0
-        out['gpu_util'] = float(vs.get('UTIL', 0))
-        out['gpu_temp'] = float(vs.get('TEMP', 0))
+    cmd = ['curl', '-s', '--max-time', str(timeout)]
+    if bearer:
+        cmd += ['-H', 'Authorization: Bearer %s' % bearer]
+    cmd.append(url)
     try:
-        mdl = http_get_json(f'http://127.0.0.1:{VLLM_PORT}/v1/models')
-        d = (mdl or {}).get('data') or []
-        if d and isinstance(d[0], dict) and d[0].get('id'):
-            out['model'] = d[0]['id']
-    except Exception:
-        pass
-    metrics = http_get_metrics(f'http://127.0.0.1:{VLLM_PORT}/metrics')
-    out['n_running'] = metrics.get('vllm:num_requests_running', 0)
-    out['n_waiting'] = metrics.get('vllm:num_requests_waiting', 0)
-    out['kv_pct'] = metrics.get('vllm:kv_cache_usage_perc', 0.0) * 100.0
-    # ritmo de generacion (decode) por delta del contador entre polls
-    gen = metrics.get('vllm:generation_tokens_total')
-    now = time.time()
-    prev_v, prev_t = _vllm_prev.get('gen'), _vllm_prev.get('ts')
-    out['gen_tps'] = 0.0
-    if gen is not None and prev_v is not None and prev_t is not None:
-        dt = now - prev_t
-        if dt >= INTERVAL * 0.5 and gen >= prev_v:
-            out['gen_tps'] = round((gen - prev_v) / dt, 1)
-    _vllm_prev['gen'] = gen
-    _vllm_prev['ts'] = now
-    return out
-
-
-def http_get_metrics(url, timeout=5):
-    """Parsea /metrics de Prometheus: dict nombre->ultimo valor numerico.
-
-    Devuelve la muestra mas reciente de cada metrica vllm: (la adecuada para
-    gauges y el acumulado para counters). Los histogramas (_bucket/_sum/_count)
-    se ignoran excepto _count que es la unica serie que leemos.
-    """
-    try:
-        r = subprocess.run(['curl', '-s', '--max-time', str(timeout), url],
-                           capture_output=True, text=True, timeout=timeout + 2)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 2)
         if r.returncode != 0:
             return {}
     except Exception:
         return {}
     out = {}
     for line in r.stdout.splitlines():
-        line = line.rstrip()
+        line = line.strip()
         if not line or line.startswith('#'):
             continue
-        # "vllm:nombre{labels} valor"
-        name, _, rest = line.partition('{')
-        rest = rest.rsplit('}', 1)[-1].strip()
-        if not name.startswith('vllm:'):
+        if '{' in line:
+            name, _, rest = line.partition('{')
+            val = rest.rsplit('}', 1)[-1].strip()
+        else:
+            bits = line.split()
+            if len(bits) < 2:
+                continue
+            name, val = bits[0], bits[1]
+        if not name.startswith(prefix):
             continue
         if any(name.endswith(sfx) for sfx in ('_bucket', '_sum', '_count')):
-            # vllm:request_success_total{...} no acaba en esos; el histograma
-            # _count lo tratamos con su nombre base mapeado mas abajo
             continue
         try:
-            out[name] = float(rest)
+            out[name] = float(val)
         except ValueError:
             continue
     return out
 
 
-def build_dat(intel, ninfer, vllm):
+def build_dat(intel, ninfer):
     lines = []
     lines.append(f"INTEL_RUNNING:{1 if intel['running'] else 0}")
     lines.append(f"INTEL_STATUS:{intel['status']}")
@@ -846,8 +840,12 @@ def build_dat(intel, ninfer, vllm):
     lines.append(f"NINFER_CPU:{ninfer['cpu']}")
     lines.append(f"NINFER_MEM_USED:{ninfer['mem_used']}")
     lines.append(f"NINFER_MEM_TOTAL:{ninfer['mem_total']}")
-    lines.append(f"NINFER_WORKERS:{ninfer.get('workers', 0)}")
-    lines.append(f"NINFER_KV_CACHE_PCT:{ninfer.get('kv_cache_pct', 0)}")
+    lines.append(f"NINFER_KV_CACHE_PCT:{ninfer.get('kv_cache_pct', 0):.0f}")
+    lines.append(f"NINFER_MTP:{ninfer.get('mtp', '')}")
+    lines.append(f"NINFER_RUNNING_REQ:{ninfer.get('n_running', 0)}")
+    lines.append(f"NINFER_WAIT_REQ:{ninfer.get('n_waiting', 0)}")
+    lines.append(f"NINFER_GEN_TPS:{ninfer.get('gen_tps', 0)}")
+    lines.append(f"NINFER_PRE_TPS:{ninfer.get('pre_tps', 0)}")
     lines.append(f"NINFER_VRAM_USED:{ninfer.get('vram_used', 0):.0f}")
     lines.append(f"NINFER_VRAM_TOTAL:{ninfer.get('vram_total', 0):.0f}")
     lines.append(f"NINFER_MODEL:{ninfer.get('model', '')}")
@@ -856,30 +854,11 @@ def build_dat(intel, ninfer, vllm):
     lines.append(f"NINFER_GPU_UTIL:{ninfer.get('gpu_util', 0)}")
     lines.append(f"NINFER_GPU_TEMP:{ninfer.get('gpu_temp', 0)}")
 
-    gpu_hist(lines, intel, ninfer, vllm)
+    gpu_hist(lines, intel, ninfer)
     text = read_ninfer_log()
     emit_loads(lines, ninfer, text)
-    # Consola: refleja el motor activo en la V100. vLLM (1cat) y ninfer no
-    # coexisten (solo corre uno): si 1cat esta arriba, la consola sale de su
-    # log; si no, de la de ninfer.
-    if vllm['running']:
-        emit_vllm_console(lines, read_vllm_log(), vllm)
-        lines.append('CONSOLE_SRC:vllm')
-    else:
-        emit_console(lines, text)
-        lines.append('CONSOLE_SRC:ninfer')
-
-    lines.append(f"VLLM_RUNNING:{1 if vllm['running'] else 0}")
-    lines.append(f"VLLM_STATUS:{vllm['status']}")
-    lines.append(f"VLLM_MODEL:{vllm['model']}")
-    lines.append(f"VLLM_RUNNING_REQ:{vllm['n_running']}")
-    lines.append(f"VLLM_WAIT_REQ:{vllm['n_waiting']}")
-    lines.append(f"VLLM_KV_PCT:{vllm['kv_pct']:.0f}")
-    lines.append(f"VLLM_GEN_TPS:{vllm['gen_tps']}")
-    lines.append(f"VLLM_VRAM_USED:{vllm['vram_used']:.0f}")
-    lines.append(f"VLLM_VRAM_TOTAL:{vllm['vram_total']:.0f}")
-    lines.append(f"VLLM_GPU_UTIL:{vllm['gpu_util']}")
-    lines.append(f"VLLM_GPU_TEMP:{vllm['gpu_temp']}")
+    # Consola: ninfer es el unico motor de la V100 (vLLM 1Cat retirado).
+    emit_console(lines, text)
 
     write_dat(lines)
 
@@ -890,8 +869,7 @@ def main():
         try:
             intel = collect_intel()
             ninfer = collect_ninfer()
-            vllm = collect_vllm()
-            build_dat(intel, ninfer, vllm)
+            build_dat(intel, ninfer)
         except Exception as e:
             print(f"Error in loop: {e}")
             time.sleep(1)
