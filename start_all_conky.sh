@@ -81,7 +81,7 @@ echo "[$(date '+%H:%M:%S')] PRIMARY_X=$PRIMARY_X; runtime confs en $RUN_DIR" | t
 # PRE-CREATE DAEMON DATA
 # ==============================================================================
 
-touch /tmp/conky_diskio.dat /tmp/conky_v100.dat /tmp/conky_arc.dat 2>/dev/null || true
+touch /tmp/conky_diskio.dat /tmp/conky_v100.dat /tmp/conky_arc.dat /tmp/conky_npu.dat 2>/dev/null || true
 
 # Los daemons de GPU (v100_stats.sh, rx480_stats.sh) se ejecutan como unidades
 # systemd --user (conky-v100-stats), igual que npu-daemon
