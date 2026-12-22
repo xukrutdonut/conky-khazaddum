@@ -44,6 +44,40 @@ export DISPLAY="$DETECTED_DISPLAY"
 echo "[$(date '+%H:%M:%S')] Using DISPLAY=$DISPLAY, XAUTHORITY=${XAUTHORITY:-default}" | tee -a "$LOG_DIR/conky.log"
 
 # ==============================================================================
+# GEOMETRÍA: gap_x es relativo al origen del monitor PRIMARIO de X
+# ==============================================================================
+# Conky 1.22 bajo mutter/XWayland coloca en X = primary_x + gap_x - 4. Si el
+# usuario arrastra las pantallas en Ajustes, el primario salta de +1920 a +0 y
+# toda la flota se apila en x=3482 (clamp). Por eso cada conf declara su
+# columna ABSOLUTA en el comentario `-- abs_x=NNNN` y aquí se generan copias
+# de ejecución con gap_x = abs_x - primary_x + 4.
+
+RUN_DIR="$HOME/.cache/conky-run"
+mkdir -p "$RUN_DIR"
+
+primary_x() {
+    DISPLAY="$DISPLAY" xrandr --listmonitors 2>/dev/null \
+        | awk '/\*/{print $3}' | sed -nE 's/.*\+([0-9]+)\+[0-9]+$/\1/p' | head -1
+}
+
+build_runtime_confs() {
+    local src fname target gap out
+    for src in "$CONKY_DIR"/conky_*.conf; do
+        fname=$(basename "$src")
+        [ "$fname" = "conky_zzz_test.conf" ] && continue
+        target=$(sed -nE 's/.*abs_x=([0-9]+).*/\1/p' "$src" | head -1)
+        [ -n "$target" ] || continue
+        gap=$(( target - PRIMARY_X + 4 ))
+        out="$RUN_DIR/$fname"
+        sed -E "s/^([[:space:]]*gap_x[[:space:]]*=[[:space:]]*)[0-9]+/\1${gap}/" "$src" > "$out"
+    done
+}
+
+PRIMARY_X=$(primary_x); PRIMARY_X=${PRIMARY_X:-0}
+build_runtime_confs
+echo "[$(date '+%H:%M:%S')] PRIMARY_X=$PRIMARY_X; runtime confs en $RUN_DIR" | tee -a "$LOG_DIR/conky.log"
+
+# ==============================================================================
 # PRE-CREATE DAEMON DATA
 # ==============================================================================
 
@@ -95,14 +129,14 @@ sleep 1
 # ==============================================================================
 
 declare -A CONKY_INSTANCES=(
-    [khazaddum]="$CONKY_DIR/conky_khazaddum.conf"
-    [rpi1]="$CONKY_DIR/conky_rpi1.conf"
-    [rpi2]="$CONKY_DIR/conky_rpi2.conf"
-    [rpi4]="$CONKY_DIR/conky_rpi4.conf"
-    [rpi3b]="$CONKY_DIR/conky_rpi3b.conf"
-    [openrouter]="$CONKY_DIR/conky_openrouter.conf"
-    [nous]="$CONKY_DIR/conky_nous.conf"
-    [containers]="$CONKY_DIR/conky_containers.conf"
+    [khazaddum]="$RUN_DIR/conky_khazaddum.conf"
+    [rpi1]="$RUN_DIR/conky_rpi1.conf"
+    [rpi2]="$RUN_DIR/conky_rpi2.conf"
+    [rpi4]="$RUN_DIR/conky_rpi4.conf"
+    [rpi3b]="$RUN_DIR/conky_rpi3b.conf"
+    [openrouter]="$RUN_DIR/conky_openrouter.conf"
+    [nous]="$RUN_DIR/conky_nous.conf"
+    [containers]="$RUN_DIR/conky_containers.conf"
 )
 
 # ==============================================================================
@@ -133,6 +167,18 @@ echo "[$(date '+%H:%M:%S')] Watchdog started."
     declare -A FAIL_COUNTS
     while true; do
         sleep 30
+
+        # Si cambió el monitor primario (Ajustes → arrastrar pantallas),
+        # regenerar las confs de ejecución y relanzar la flota: el resto la
+        # levanta el bucle de abajo.
+        NEW_PX=$(primary_x); NEW_PX=${NEW_PX:-0}
+        if [ "$NEW_PX" != "$PRIMARY_X" ]; then
+            PRIMARY_X="$NEW_PX"
+            build_runtime_confs
+            echo "[$(date '+%H:%M:%S')] Primary monitor cambió a +$PRIMARY_X: regenerando geometría y relanzando conky." | tee -a "$LOG_DIR/conky.log"
+            killall -9 conky 2>/dev/null || true
+            sleep 1
+        fi
 
         # Verify display is still reachable
         if ! DISPLAY="$DISPLAY" xset q >/dev/null 2>&1; then
