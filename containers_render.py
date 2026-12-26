@@ -149,7 +149,7 @@ def console_section(data):
     if not n:
         return
     print()
-    print("${color4}── Consola ninfer ──${color}")
+    print("${color4}── Consola ninfer-volta ──${color}")
     # Reloj de cuadraditos: 4 slots de concurrencia (max-concurrency del router).
     CAP = 4
     try:
@@ -239,7 +239,7 @@ def render():
 
     # ══════════ NInfer — V100 :8090 ══════════
     print()
-    print("${color4}── Ninfer — NVIDIA V100 ──${color}")
+    print("${color4}── ninfer-volta — NVIDIA V100 ──${color}")
     running = data.get('NINFER_RUNNING', '0') == '1'
     if not running:
         print(f"${{color3}}Estado: {data.get('NINFER_STATUS', 'unknown')}${{color}}")
@@ -265,11 +265,17 @@ def render():
         quant = data.get('NINFER_QUANT', '')
         ctx = data.get('NINFER_CTX', '')
         mtp = data.get('NINFER_MTP', '')
+        spec = data.get('NINFER_SPEC', '')
         if quant:
             bits.append(quant)
         if ctx:
-            bits.append(f'ctx {ctx}')
-        if mtp:
+            if ctx.isdigit() and int(ctx) >= 1_000_000:
+                bits.append(f'ctx {int(ctx)/1048576:g}M')
+            else:
+                bits.append(f'ctx {ctx}')
+        if spec:
+            bits.append(f'{spec} {mtp}'.strip())
+        elif mtp:
             bits.append(f'mtp {mtp}')
         suffix = f"({', '.join(bits)})" if bits else ''
         print(f"${{color2}}▶ {short}${{color}} ${{color1}}{suffix}${{color}}")
@@ -285,6 +291,41 @@ def render():
         if total_vram > 0:
             print(f"${{color1}}VRAM: ${{color2}}{used_vram:.0f}/{total_vram:.0f} GB${{color}}")
         for line in gpu_panel(data, 'NINFER_GPU_UTIL', 'Uso GPU V100:', f' · {gpu_temp}°C'):
+            print(line)
+
+    # ══════════ llama.cpp — RX 480 :8081 ══════════
+    print()
+    print("${color4}── llama.cpp — Radeon RX 480 ──${color}")
+    running = data.get('RX480_RUNNING', '0') == '1'
+    if not running:
+        print(f"${{color3}}Estado: {data.get('RX480_STATUS', 'unknown')}${{color}}")
+        print("${color1}:8081${color}  ${color3}DETENIDO${color}")
+    else:
+        vram_used = float(data.get('RX480_VRAM_USED', '0') or 0)
+        vram_total = float(data.get('RX480_VRAM_TOTAL', '0') or 0)
+        vram_pct = float(data.get('RX480_VRAM_PCT', '0') or 0)
+        gpu_temp = float(data.get('RX480_GPU_TEMP', '0') or 0)
+        gpu_pwr = float(data.get('RX480_GPU_PWR', '0') or 0)
+        freq = int(float(data.get('RX480_FREQ', '0') or 0))
+        freqmax = int(float(data.get('RX480_FREQMAX', '0') or 0))
+        model = data.get('RX480_MODEL', '?')
+        short = model if len(model) <= 26 else model[:23] + '...'
+        bits = []
+        quant = data.get('RX480_QUANT', '')
+        ctx = data.get('RX480_CTX', '')
+        if quant:
+            bits.append(quant)
+        if ctx:
+            bits.append(f'ctx {ctx}')
+        suffix = f"({', '.join(bits)})" if bits else ''
+        print(f"${{color1}}Estado: ${{color2}}running${{color}}  ${{color1}}:8081${{color}}")
+        print(f"${{color2}}▶ {short}${{color}} ${{color1}}{suffix}${{color}}")
+        if vram_total > 0:
+            print(f"${{color1}}VRAM: ${{color2}}{vram_used:.0f}/{vram_total:.0f} MB${{color}}  "
+                  f"${{color1}}(${{color4}}{vram_pct:.0f}%${{color1}})${{color}}  "
+                  f"${{color1}}{freq}/{freqmax} MHz${{color}}")
+        for line in gpu_panel(data, 'RX480_GPU_UTIL', 'Uso GPU RX480:',
+                              f' · {gpu_temp:.0f}°C · {gpu_pwr:.0f} W'):
             print(line)
 
     console_section(data)
