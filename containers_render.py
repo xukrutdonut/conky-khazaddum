@@ -271,6 +271,8 @@ def render():
         if ctx:
             if ctx.isdigit() and int(ctx) >= 1_000_000:
                 bits.append(f'ctx {int(ctx)/1048576:g}M')
+            elif ctx.isdigit() and int(ctx) >= 100_000 and int(ctx) % 1000 == 0:
+                bits.append(f'ctx {int(ctx)//1000}k')
             else:
                 bits.append(f'ctx {ctx}')
         if spec:
