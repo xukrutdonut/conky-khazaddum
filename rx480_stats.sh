@@ -71,7 +71,8 @@ while true; do
     (( vtot > 0 )) && vpct=$(( vused * 100 / vtot ))
     # pp_dpm_sclk marca con '*' el nivel activo; hwmon freq1_input = reloj de shader
     freq=$(( $(cat "$dev/hwmon/$hwmon/freq1_input" 2>/dev/null || echo 0) / 1000000 ))
-    fmax=$(( $(awk '/^\s*\*\s*[0-9]+:/{print $2; exit}' "$dev/pp_dpm_sclk" 2>/dev/null || echo 0) / 1000000 ))
+    fmax=$(tail -1 "$dev/pp_dpm_sclk" 2>/dev/null | awk '{print $2}' | tr -dc '0-9')
+    fmax=${fmax:-0}
     [[ "$freq" == "0" ]] && freq=$fmax
 
     write_out "ok" "$pci" "$drv" "$link" "$util" "$temp" "$power" "$vused" "$vtot" "$vpct" "$freq" "$fmax"

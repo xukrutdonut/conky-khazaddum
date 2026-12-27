@@ -29,6 +29,31 @@ RX480_LLAMA_KEY = os.environ.get('RX480_LLAMA_KEY', 'rx480')
 RX480_UNIT = 'rx480-llama.service'
 RX480_DAT = '/tmp/conky_rx480.dat'
 
+# --- NeuralSplice: consola de enrutamiento ---
+# route.json (plan de motores) + logs del door (:18093) y del auto-router
+# (:18096). El door registra cada peticion con wall/ttft/dtok/hit; el auto
+# registra cada decision 'model=auto -> <nodo> (modelo) pt=N load=N'.
+NS_ROUTE_FILE = os.path.expanduser(
+    '~/produccion/ia/ia-services-stack/neuralsplice/state/route/route.json')
+NS_DOOR_CONTAINER = 'neuralsplice'
+NS_AUTO_CONTAINER = 'neuralsplice-auto'
+
+# --- monitor de prefill de las 3 tarjetas ---
+# OVMS y llama.cpp no exponen tok/s de prefill: el daemon sondea cada
+# PREFILL_INTERVAL s con una peticion de prueba (stream, max_tokens=1) y
+# mide el TTFT; prefill_tps = tokens del prompt / ttft.
+PREFILL_INTERVAL = 60
+PREFILL_PROMPT = ('monitorea el enrutamiento del stack de inferencia local '
+                  'y mide la velocidad de prefill de cada tarjeta. ' * 14)
+PREFILL_ENGINES = [
+    ('V100', 'http://127.0.0.1:8090/v1/chat/completions', 'qwen4-35b-a3b', None),
+    ('Arc', 'http://127.0.0.1:8006/v1/chat/completions', 'Qwen3-4B-64k-int4-ov', None),
+    ('RX480', 'http://127.0.0.1:8081/v1/chat/completions', 'qwen3-4b-rx480',
+     os.environ.get('RX480_LLAMA_KEY', 'rx480')),
+]
+_prefill_last = 0.0
+_prefill_val = {'V100': 0.0, 'Arc': 0.0, 'RX480': 0.0}
+
 # --- histórico persistido (revive del commit c61f97c; se perdió en a90bd83) ---
 # 180 muestras x 5 s = 15 min; se agrega por máximos a SPARK_W columnas para que
 # los picos no se pierdan. Persiste en disco para no vaciarse al reiniciar el
@@ -209,164 +234,9 @@ def fmt_tok(n):
     return str(n)
 
 
-def abbrev_req(line, force=False):
-    """Linea de peticion individual con identidad + motivo.
-    force=True: formatea cualquier peticion (incluso corta/stop token) -> se usa
-    para la ultima peticion, siempre visible. force=False: solo destacadas
-    (grande/lenta/no-stop); las normales devuelven '' para no saturar."""
-    ts = ''
-    m = re.search(r'\d{4}-\d{2}-\d{2} (\d{2}:\d{2}:\d{2})', line)
-    if m:
-        ts = m.group(1)[3:]  # mm:ss
-    if ' done | openai' in line:
-        # ninfer separa miles con coma ('prompt 68,812'): limpiar antes de int()
-        pr = re.search(r'prompt ([\d,]+)', line)
-        op = re.search(r'output ([\d,]+)', line)
-        tot = re.search(r'total ([0-9.]+) ?(ms|s)', line)
-        dec = re.search(r'decode ([\d.]+k?) tok/s', line)
-        reason = 'stop token'
-        rt = re.search(r'done \| openai-chat [^|]*\| ([a-z ]+) \| prompt', line)
-        if rt:
-            reason = rt.group(1).strip()
-        # ---- destacado? ----
-        pr_n = int(pr.group(1).replace(',', '')) if pr else 0
-        op_n = int(op.group(1).replace(',', '')) if op else 0
-        out_n = op_n
-        tot_s = 0.0
-        if tot:
-            tot_s = float(tot.group(1)) * (1.0 if tot.group(2) == 's' else 0.001)
-        crit = (out_n >= 400) or (tot_s >= 4.0) or any(
-            w in reason for w in ('limit', 'error', 'timeout', 'cancel', 'abort', 'disconnect'))
-        if not force and not crit:
-            return ''  # peticion normal: solo visible si force (ultima)
-        head = f'ID {m_req(line)}'
-        toks = f'{fmt_tok(pr_n) if pr else "?"}->{fmt_tok(op_n) if op else "?"}'
-        total = f'{tot.group(1)}{"ms" if tot.group(2) == "ms" else "s"}' if tot else ''
-        rate = f'{fmt_tokrate(dec.group(1))} tok/s' if dec else ''
-        # 'tool calls' es el cierre normal de las peticiones del agente: no es
-        # motivo que merezca etiqueta (solo los cierres anormales).
-        extra = reason if reason not in ('stop token', 'tool calls') else ''
-        stamp = f'[{ts or "?"}]'
-        # Presupuesto: 48 chars utiles de columna. Se intenta con unidad,
-        # ritmo y motivo; si no cabe se sacrifica primero la unidad 'tok',
-        # luego el ritmo y por ultimo el motivo (el tiempo va siempre).
-        best = None
-        for with_rate in (True, False):
-            for unit in (' tok', ''):
-                parts = [head, toks + unit]
-                if total:
-                    parts.append(total)
-                if with_rate and rate:
-                    parts.append(rate)
-                if extra:
-                    parts.append(extra)
-                parts.append(stamp)
-                txt = ' · '.join(parts)
-                if len(txt) <= 48:
-                    best = txt
-                    break
-            if best:
-                break
-        return best or ' · '.join([head, toks, stamp])
-    return ''
 
 
-def abbrev_resumen(line):
-    """Resumen de throughput (cada 5s): prefill + decode, hora al final.
-    'en curso' se omite: el reloj de cuadraditos de la cabecera ya lo muestra.
 
-    El 'prefill N tok/s' del motor es tokens prefilled / 5 s de VENTANA, no el
-    ritmo real: con cache de prefijo solo entran ~100-300 tokens nuevos y el
-    burst dura una fraccion del ciclo, asi que salia 30-40 tok/s mientras el
-    TTFT era de 0,5 s (ritmo real 200-1900 tok/s, el que da la linea 'done').
-    Por eso aqui se pinta el CONTADOR de tokens prefilled, que no engana.
-    """
-    pre = re.search(r'prefill [\d.]+k? tok/s \(([\d,]+k?) tok\)', line)
-    dec = re.search(r'decode ([\d.]+k?) tok/s', line)
-    ts = ''
-    m = re.search(r'\d{4}-\d{2}-\d{2} (\d{2}:\d{2}:\d{2})', line)
-    if m:
-        ts = m.group(1)[3:]  # mm:ss
-    bits = []
-    if pre: bits.append(f'prefill {fmt_tokrate(pre.group(1))} tok')
-    if dec: bits.append(f'decode {fmt_tokrate(dec.group(1))} tok/s')
-    if ts: bits.append(f'[{ts}]')
-    return ' · '.join(bits)
-
-
-def m_req(line):
-    m = re.search(r'req#(\d+)', line)
-    return m.group(1) if m else '?'
-
-
-def console_done(text, minn=3, maxx=10):
-    """Lineas de la consola, en orden cronologico: SIEMPRE la ultima peticion
-    individual completada (con identidad), + resumen de throughput cada 5s,
-    + peticiones destacadas extra (grandes/lentas/no-stop) si las hay."""
-    last_done = None
-    prim, sec = [], []
-    for raw in reversed(text.splitlines()):
-        if 'throughput |' in raw or 'engine ready' in raw or 'loading weights' in raw:
-            if len(prim) < maxx * 4:      # tope: no acumular miles de resumenes
-                ab = abbrev_resumen(raw)
-                if ab:
-                    prim.append((raw, ab))
-        elif ' done |' in raw:
-            if last_done is None:
-                ab = abbrev_req(raw, force=True)  # ultima: siempre visible
-                if ab:
-                    last_done = (raw, ab)
-            else:
-                ab = abbrev_req(raw)  # resto: solo si destacada
-                if ab:
-                    sec.append((raw, ab))
-        # No cortar antes de haber encontrado la ultima peticion completada:
-        # el buffer esta lleno de resumenes throughput y el ID se perderia.
-        if len(prim) >= maxx and last_done is not None:
-            break
-    entries = []
-    if last_done:
-        entries.append(last_done)
-    extra_pool = prim + sec
-    # Resumenes (ya en orden cronologico, mas antigua primero) tras la peticion.
-    entries += extra_pool[: maxx - len(entries)]
-    # La peticion (con id) queda arriba, visible aunque la ventana recorte el fondo.
-    # Si faltan hasta minn, ampliar la ventana hacia atras en el log con resumenes.
-    if len(entries) < minn:
-        more = []
-        seen = {raw for raw, _ in entries}
-        for raw in reversed(text.splitlines()):
-            if 'throughput' not in raw or raw in seen:
-                continue
-            ab = abbrev_resumen(raw)
-            if ab:
-                more.append((raw, ab))
-                if len(entries) + len(more) >= minn:
-                    break
-        more.reverse()
-        entries = (more + entries)[:maxx]
-    return entries
-
-
-def emit_console(lines, text):
-    """CONSOLE*: linea de actividad abreviada + tipo de color (min 5, max 10).
-    CONSOLE_RUN: procesos en curso (running N de la ultima linea throughput)."""
-    act = console_done(text)
-    lines.append(f'CONSOLE_COUNT:{len(act)}')
-    for i, (raw, ab) in enumerate(act):
-        kind = 'thr' if ('throughput' in raw or 'engine ready' in raw or 'loading weights' in raw) else 'hi'
-        lines.append(f'CONSOLE{i}_T:{kind}')
-        lines.append(f'CONSOLE{i}_L:{ab}')
-    # running N: la linea throughput mas reciente del buffer indica cuantos
-    # procesos hay en curso (prefill + decode en el slot). Se usa de tope.
-    run = 0
-    for raw in reversed(text.splitlines()):
-        if 'throughput |' in raw:
-            m = re.search(r'running (\d+)', raw)
-            if m:
-                run = int(m.group(1))
-            break
-    lines.append(f'CONSOLE_RUN:{run}')
 
 
 def emit_loads(lines, ninfer, text):
@@ -926,6 +796,159 @@ def collect_rx480():
     return out
 
 
+def read_route_json():
+    """Plan de motores de NeuralSplice (route.json): id -> url/modelo/familia."""
+    try:
+        with open(NS_ROUTE_FILE) as f:
+            d = json.load(f)
+        return d.get('engines') or {}
+    except Exception:
+        return {}
+
+
+def read_ns_logs():
+    """Ultimas lineas de los logs del door y del auto-router (docker logs)."""
+    out = {'door': '', 'auto': ''}
+    for key, cont in (('door', NS_DOOR_CONTAINER), ('auto', NS_AUTO_CONTAINER)):
+        try:
+            r = subprocess.run(['docker', 'logs', '--tail', '400', cont],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, timeout=8)
+            out[key] = (r.stdout or '')[-131072:]
+        except Exception:
+            pass
+    return out
+
+
+def parse_door_routes(text, maxn=6):
+    """Rutas del door: (ts, model, engine, status, wall_s, ttft_s, ctoks, dtok).
+
+    Linea: '2026-12-27T18:26:08 POST /v1/chat/completions model=X engine=Y
+    status=200 wall_us=N ttft_us=N ctoks=N chunks=N dtok=N hit=N'. Solo POST
+    con status 200 (las 404 de sondeo y los GET se ignoran).
+    """
+    routes = []
+    for line in text.splitlines():
+        if ' POST /v1/chat/completions ' not in line or 'status=200' not in line:
+            continue
+        def num(k):
+            m = re.search(k + r'=([-0-9.]+)', line)
+            return float(m.group(1)) if m else 0.0
+        m = re.search(r'^(\S+T\d{2}:\d{2}:\d{2})', line)
+        ts = m.group(1) if m else ''
+        mm = re.search(r'model=(\S+)', line)
+        me = re.search(r'engine=(\S+)', line)
+        routes.append({
+            'ts': ts, 'model': mm.group(1) if mm else '?',
+            'engine': me.group(1) if me else '?',
+            'wall': num('wall_us') / 1e6, 'ttft': num('ttft_us') / 1e6,
+            'ctoks': int(num('ctoks')), 'dtok': num('dtok'),
+        })
+    return routes[-maxn:]
+
+
+def parse_auto_routes(text, maxn=4):
+    """Decisiones del auto-router: (dur_s, destino, modelo, pt, load).
+
+    Linea: '[auto] 15.44s model=auto -> v100 (qwen4-35b-a3b) tools pt=62522
+    mt=256 load=2 (queued)'.
+    """
+    out = []
+    for line in text.splitlines():
+        m = re.search(r'\[auto\] ([\d.]+)s model=\S+ -> (\S+) \((\S+)\).*pt=(\d+).*load=(\d+)', line)
+        if m:
+            out.append({'dur': float(m.group(1)), 'node': m.group(2),
+                        'model': m.group(3), 'pt': int(m.group(4)),
+                        'load': int(m.group(5))})
+    return out[-maxn:]
+
+
+def probe_prefill():
+    """Sondea las 3 tarjetas y mide tok/s de prefill.
+
+    Peticion no-stream con max_tokens=1: el wall total es practicamente el
+    tiempo de prefill (1 token de decode es despreciable). prefill_tps =
+    tokens del prompt / wall. Se ejecuta como mucho cada PREFILL_INTERVAL s;
+    entre sondeos se reutiliza la ultima medida.
+    """
+    global _prefill_last
+    now = time.time()
+    if now - _prefill_last < PREFILL_INTERVAL:
+        return dict(_prefill_val)
+    _prefill_last = now
+    import urllib.request, random, string
+    # Prefijo aleatorio: fuerza prefill real (llama.cpp reutiliza la caché de
+    # prompt por slot si el prompt es idéntico entre sondeos).
+    prompt = ''.join(random.choices(string.ascii_letters, k=8)) + ' ' + PREFILL_PROMPT
+    ntok = max(1, len(prompt.split()))
+    for name, url, model, key in PREFILL_ENGINES:
+        try:
+            payload = json.dumps({'model': model,
+                                  'messages': [{'role': 'user', 'content': prompt}],
+                                  'max_tokens': 1, 'stream': True}).encode()
+            req = urllib.request.Request(url, data=payload,
+                                         headers={'Content-Type': 'application/json'})
+            if key:
+                req.add_header('Authorization', 'Bearer ' + key)
+            t0 = time.time()
+            with urllib.request.urlopen(req, timeout=60) as r:
+                # Leer hasta el final del stream: con max_tokens=1 el wall
+                # total es practicamente el tiempo de prefill (OVMS se cuelga
+                # en no-stream, pero el stream responde).
+                while True:
+                    chunk = r.readline()
+                    if not chunk or b'[DONE]' in chunk:
+                        break
+            wall = time.time() - t0
+            _prefill_val[name] = round(ntok / wall, 1) if wall > 0 else 0.0
+        except Exception:
+            _prefill_val[name] = 0.0
+    return dict(_prefill_val)
+
+
+def ns_short_model(m):
+    """Id de modelo a forma corta (cabe en 48 cols en la consola)."""
+    table = {'qwen4-35b-a3b': 'qwen4', 'qwen3-4b-rx480': 'qwen3-4b',
+             'lfm2.5-350m-rx480': 'lfm2.5', 'Qwen3-4B-64k-int4-ov': 'qwen3-4b-ov',
+             'qwen3-embedding-0.6b-int4-ov': 'embed'}
+    return table.get(m, m if len(m) <= 12 else m[:11] + '…')
+
+
+def ns_node_of(eid):
+    """'engine-127.0.0.1-8090' -> 'v100:8090' (nodo por puerto)."""
+    m = re.search(r'-(\d+)$', eid)
+    port = m.group(1) if m else '?'
+    node = {'8090': 'v100', '18082': 'rx480', '8083': 'rx480', '8006': 'arc',
+            '8012': 'npu'}.get(port, eid.split('-')[0])
+    return f'{node}:{port}'
+
+
+def emit_neuralsplice(lines, engines, routes, auto_routes, prefill):
+    """Filas NS_* de la consola de enrutamiento + monitor de prefill."""
+    lines.append(f'NS_ENGINES:{len(engines)}')
+    for i, (eid, e) in enumerate(sorted(engines.items())):
+        port = int(re.sub(r'.*:(\d+)$', r'\1', e.get('url', '')) or 0)
+        lines.append(f'NS_E{i}_ID:{eid}')
+        lines.append(f'NS_E{i}_MODEL:{e.get("model", "")}')
+        lines.append(f'NS_E{i}_PORT:{port}')
+        lines.append(f'NS_E{i}_UP:{1 if port_open(port) else 0}')
+    lines.append(f'NS_ROUTES:{len(routes)}')
+    for i, r in enumerate(routes):
+        lines.append(f'NS_R{i}_L:{ns_short_model(r["model"])}->{ns_node_of(r["engine"])} · {r["wall"]:.1f}s · '
+                     f'ttft {r["ttft"]:.2f}s · {r["dtok"]:.0f} tok/s · '
+                     f'{r["ctoks"]} tok [{r["ts"][11:16] if r["ts"] else "?"}]')
+    lines.append(f'NS_AUTO:{len(auto_routes)}')
+    for i, a in enumerate(auto_routes):
+        lines.append(f'NS_A{i}_L:auto->{a["node"]} ({ns_short_model(a["model"])}) · pt {fmt_tok(a["pt"])} · '
+                     f'load {a["load"]} · {a["dur"]:.1f}s')
+    for name in ('V100', 'Arc', 'RX480'):
+        v = prefill.get(name, 0.0)
+        hist_push(f'PF_{name}', v / 10.0)  # escala 0-1000 tok/s -> 0-100
+        lines.append(f'PF_{name}:{v:.0f}')
+        lines.append(f'PF_{name}_SPARK:{spark("PF_" + name)}')
+    hist_save()
+
+
 def build_dat(intel, ninfer, rx480=None):
     lines = []
     lines.append(f"INTEL_RUNNING:{1 if intel['running'] else 0}")
@@ -996,8 +1019,17 @@ def build_dat(intel, ninfer, rx480=None):
     gpu_hist(lines, intel, ninfer, rx480)
     text = read_ninfer_log()
     emit_loads(lines, ninfer, text)
-    # Consola: ninfer es el unico motor de la V100 (vLLM 1Cat retirado).
-    emit_console(lines, text)
+    # Consola de enrutamiento NeuralSplice + monitor de prefill (sustituye a
+    # la antigua consola ninfer-volta).
+    try:
+        engines = read_route_json()
+        logs = read_ns_logs()
+        routes = parse_door_routes(logs['door'])
+        auto_routes = parse_auto_routes(logs['auto'])
+        prefill = probe_prefill()
+        emit_neuralsplice(lines, engines, routes, auto_routes, prefill)
+    except Exception as e:
+        lines.append(f'NS_ERROR:{e}')
 
     write_dat(lines)
 

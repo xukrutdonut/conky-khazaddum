@@ -3,8 +3,8 @@
 Daemon: monitoriza JDownloader (contenedor en .105 via API de My JDownloader).
 Escribe /tmp/jdownloader_stats.json atomicamente cada POLL_INTERVAL segundos.
 
-Fuente: api.jdownloader.org (My JDownloader), credenciales en
-~/.config/conky/.jd_creds (MYJDOWNLOADER_EMAIL/PASSWORD/DEVICE_NAME).
+Fuente: api.jdownloader.org (My JDownloader), credenciales en Vaultwarden
+(vía bwget, item 'JDownloader MyJD (Docker)').
 
 Payload:
   ts, state ('RUNNING'|'PAUSED'|'STOPPED'|...), speed (B/s global),
@@ -14,6 +14,7 @@ Payload:
 """
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -24,7 +25,6 @@ except ImportError:
     myjdapi = None
 
 STATS_FILE = '/tmp/jdownloader_stats.json'
-CRED_FILE = os.path.expanduser('~/.config/conky/.jd_creds')
 POLL_INTERVAL = 30
 MAX_ACTIVE = 6
 
@@ -32,13 +32,20 @@ FIELDS = [{'name': True, 'bytesLoaded': True, 'bytesTotal': True,
            'speed': True, 'finished': True, 'status': True}]
 
 
+def bwget(field):
+    item = 'JDownloader MyJD (Docker)'
+    out = subprocess.run(['bwget', field, item], capture_output=True, text=True)
+    if out.returncode != 0:
+        raise RuntimeError(out.stderr.strip() or out.stdout.strip())
+    return out.stdout.strip()
+
+
 def read_creds():
-    env = {}
-    with open(CRED_FILE) as f:
-        for line in f:
-            k, _, v = line.strip().partition('=')
-            env[k] = v
-    return env
+    return {
+        'MYJDOWNLOADER_EMAIL': bwget('username'),
+        'MYJDOWNLOADER_PASSWORD': bwget('password'),
+        'MYJDOWNLOADER_DEVICE_NAME': 'JDownloader@Docker',
+    }
 
 
 def collect():

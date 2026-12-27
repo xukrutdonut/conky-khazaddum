@@ -138,41 +138,66 @@ def fmt_age(sec):
     return f'{sec//3600}h{(sec%3600)//60:02d}'
 
 
-def console_section(data):
-    """Consola de actividad en vivo de NInfer (unico motor de la V100).
-    Cabeza: reloj de cuadraditos de capacidad fija (slots de concurrencia),
-    relleno = procesos en curso, vacio = slot libre."""
-    try:
-        n = int(data.get('CONSOLE_COUNT', '0') or 0)
-    except ValueError:
-        return
-    if not n:
-        return
+def ns_short_model(m):
+    """Id de modelo a forma corta para la consola (cabe en 48 cols)."""
+    table = {'qwen4-35b-a3b': 'qwen4', 'qwen3-4b-rx480': 'qwen3-4b',
+             'lfm2.5-350m-rx480': 'lfm2.5', 'Qwen3-4B-64k-int4-ov': 'qwen3-4b-ov',
+             'qwen3-embedding-0.6b-int4-ov': 'embed'}
+    return table.get(m, m if len(m) <= 12 else m[:11] + '…')
+
+
+def ns_short_engine(eid):
+    """'engine-127.0.0.1-8090' -> 'v100:8090' (nodo por puerto + puerto)."""
+    m = re.search(r'-(\d+)$', eid)
+    port = m.group(1) if m else '?'
+    node = {'8090': 'v100', '18082': 'rx480', '8083': 'rx480', '8006': 'arc',
+            '8012': 'npu'}.get(port, eid.split('-')[0])
+    return f'{node}:{port}'
+
+
+def ns_console_section(data):
+    """Consola de enrutamiento NeuralSplice: motores del plan, ultimas rutas
+    del door, decisiones del auto-router y prefill de las 3 tarjetas."""
     print()
-    print("${color4}── Consola ninfer-volta ──${color}")
-    # Reloj de cuadraditos: 4 slots de concurrencia (max-concurrency del router).
-    CAP = 4
+    print("${color4}── NeuralSplice · enrutamiento ──${color}")
     try:
-        run = int(data.get('CONSOLE_RUN', '0') or 0)
+        n_eng = int(data.get('NS_ENGINES', '0') or 0)
     except ValueError:
-        run = 0
-    run = max(0, min(CAP, run))
-    cells = '${color2}' + '█' * run + '${color}' + '░' * (CAP - run)
-    print(f"${{color1}}en curso:${{color}} {cells}"
-          f"  ${{color2}}{run}/{CAP}${{color}}")
-    for i in range(n):
-        kind = data.get(f'CONSOLE{i}_T', '')
-        txt = data.get(f'CONSOLE{i}_L', '')
-        if not txt:
-            continue
-        if kind == 'thr':
-            print(f"${{color2}}{txt}${{color}}")
-        elif kind == 'hi':
-            print(f"${{color4}}{txt}${{color}}")
-        elif 'loading' in txt or 'engine ready' in txt:
-            print(f"${{color5}}{txt}${{color}}")
-        else:
-            print(f"${{color2}}{txt}${{color}}")
+        n_eng = 0
+    if n_eng:
+        for i in range(n_eng):
+            eid = data.get(f'NS_E{i}_ID', '?')
+            model = data.get(f'NS_E{i}_MODEL', '?')
+            port = data.get(f'NS_E{i}_PORT', '?')
+            up = data.get(f'NS_E{i}_UP', '0') == '1'
+            mark = '${color2}▶${color}' if up else '${color3}·${color}'
+            st = '${color2}up${color}' if up else '${color3}down${color}'
+            print(f"   {mark} {ns_short_model(model):<12} {port:>5}  {st}")
+    try:
+        n_r = int(data.get('NS_ROUTES', '0') or 0)
+    except ValueError:
+        n_r = 0
+    if n_r:
+        print("${color1}rutas (door):${color}")
+        for i in range(max(0, n_r - 3), n_r):
+            txt = data.get(f'NS_R{i}_L', '')
+            if txt:
+                print(f"   ${{color2}}{txt}${{color}}")
+    try:
+        n_a = int(data.get('NS_AUTO', '0') or 0)
+    except ValueError:
+        n_a = 0
+    if n_a:
+        print("${color1}auto-router:${color}")
+        for i in range(max(0, n_a - 2), n_a):
+            txt = data.get(f'NS_A{i}_L', '')
+            if txt:
+                print(f"   ${{color5}}{txt}${{color}}")
+    pf = []
+    for name in ('V100', 'Arc', 'RX480'):
+        v = data.get(f'PF_{name}', '0')
+        pf.append(f'{name} {v}')
+    print(f"${{color1}}Prefill t/s:${{color}} ${{color2}}{' · '.join(pf)}${{color}}")
 
 
 def render():
@@ -330,7 +355,7 @@ def render():
                               f' · {gpu_temp:.0f}°C · {gpu_pwr:.0f} W'):
             print(line)
 
-    console_section(data)
+    ns_console_section(data)
 
 if __name__ == '__main__':
     render()
