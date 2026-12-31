@@ -347,9 +347,9 @@ def http_get_json(url, timeout=3, bearer=None):
     return None
 
 
-def port_open(port, timeout=1):
+def port_open(port, timeout=1, host='127.0.0.1'):
     try:
-        with socket.create_connection(('127.0.0.1', port), timeout=timeout):
+        with socket.create_connection((host, port), timeout=timeout):
             return True
     except OSError:
         return False
@@ -928,10 +928,11 @@ def emit_neuralsplice(lines, engines, routes, auto_routes, prefill):
     lines.append(f'NS_ENGINES:{len(engines)}')
     for i, (eid, e) in enumerate(sorted(engines.items())):
         port = int(re.sub(r'.*:(\d+)$', r'\1', e.get('url', '')) or 0)
+        host = re.sub(r'^https?://([^:/]+).*$', r'\1', e.get('url', '')) or '127.0.0.1'
         lines.append(f'NS_E{i}_ID:{eid}')
         lines.append(f'NS_E{i}_MODEL:{e.get("model", "")}')
         lines.append(f'NS_E{i}_PORT:{port}')
-        lines.append(f'NS_E{i}_UP:{1 if port_open(port) else 0}')
+        lines.append(f'NS_E{i}_UP:{1 if port_open(port, host=host) else 0}')
     lines.append(f'NS_ROUTES:{len(routes)}')
     for i, r in enumerate(routes):
         lines.append(f'NS_R{i}_L:{ns_short_model(r["model"])}->{ns_node_of(r["engine"])} · {r["wall"]:.1f}s · '
