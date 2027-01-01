@@ -24,10 +24,13 @@ NINFER_API = f'http://127.0.0.1:{NINFER_PORT}'
 NINFER_API_KEY = os.environ.get('NINFER_API_KEY', 'ninfer')
 
 # Motor llama.cpp Vulkan en la RX 480 (USB4): unidad systemd rx480-llama.service
-RX480_LLAMA_PORT = 8081
+RX480_LLAMA_PORT = 8086
 RX480_LLAMA_KEY = os.environ.get('RX480_LLAMA_KEY', 'rx480')
-RX480_UNIT = 'rx480-llama.service'
+RX480_UNIT = 'rx480-sd.service'
 RX480_DAT = '/tmp/conky_rx480.dat'
+# LocalMaxxer: motor lmx-engine en la RX 480 (sin API HTTP; se sondea el
+# proceso y el json del downloader en ~/.config/LocalMaxxer/downloader/).
+LMX_DL_DIR = '/home/arkantu/.config/LocalMaxxer/downloader'
 
 # --- NeuralSplice: consola de enrutamiento ---
 # route.json (plan de motores) + logs del door (:18093) y del auto-router
@@ -754,8 +757,8 @@ def read_rx480_gpu_stats():
 
 def collect_rx480():
     """Estado de llama.cpp Vulkan (Qwen3-4B) en la RX 480, :8081."""
-    out = {'running': False, 'status': 'stopped', 'model': '', 'quant': 'Q4_K_M',
-           'ctx': '65536', 'gpu_util': 0.0, 'gpu_temp': 0.0, 'gpu_pwr': 0.0,
+    out = {'running': False, 'status': 'stopped', 'model': '', 'quant': 'fp16',
+           'ctx': '', 'gpu_util': 0.0, 'gpu_temp': 0.0, 'gpu_pwr': 0.0,
            'vram_used': 0.0, 'vram_total': 0.0, 'vram_pct': 0.0,
            'freq': 0, 'freqmax': 0, 'link': '', 'state': ''}
     try:
@@ -792,7 +795,54 @@ def collect_rx480():
         if data and isinstance(data[0], dict):
             out['model'] = data[0].get('id', '') or out['model']
     if not out['model']:
-        out['model'] = 'qwen3-4b-rx480'
+        out['model'] = 'sd-xl-turbo-fp16'
+    return out
+
+
+def collect_localmaxxer():
+    """LocalMaxxer (motor lmx-engine en la RX 480): proceso vivo + descarga activa.
+
+    El engine no expone API HTTP (habla por stdio con la app), así que el
+    estado sale del proceso y del json del downloader: ficheros completados
+    vs. esperados y presencia de .part.
+    """
+    out = {'running': False, 'model': '', 'variant': '', 'state': 'inactivo',
+           'file_done': 0, 'file_total': 0}
+    try:
+        r = subprocess.run(['pgrep', '-f', 'lmx-engine serve'],
+                           capture_output=True, text=True, timeout=3)
+        out['running'] = bool((r.stdout or '').strip())
+    except Exception:
+        pass
+    try:
+        import glob
+        for jf in sorted(glob.glob(os.path.join(LMX_DL_DIR, '*.json'))):
+            j = json.load(open(jf))
+            out['model'] = j.get('model', '')
+            out['variant'] = j.get('variant', '')
+            d = j.get('dir', '')
+            files = j.get('files') or []
+            out['file_total'] = len(files)
+            done = 0
+            part = False
+            for f in files:
+                name = f.get('name', '')
+                if not name:
+                    continue
+                if os.path.exists(os.path.join(d, name + '.part')):
+                    part = True
+                elif os.path.exists(os.path.join(d, name)):
+                    done += 1
+            out['file_done'] = done
+            if part:
+                out['state'] = 'descargando'
+            elif out['file_total'] and done == out['file_total']:
+                out['state'] = 'listo'
+            break
+    except Exception:
+        pass
+    if not out['model']:
+        out['state'] = 'inactivo'
     return out
 
 
@@ -950,7 +1000,7 @@ def emit_neuralsplice(lines, engines, routes, auto_routes, prefill):
     hist_save()
 
 
-def build_dat(intel, ninfer, rx480=None):
+def build_dat(intel, ninfer, rx480=None, lmx=None):
     lines = []
     lines.append(f"INTEL_RUNNING:{1 if intel['running'] else 0}")
     lines.append(f"INTEL_STATUS:{intel['status']}")
@@ -1017,6 +1067,14 @@ def build_dat(intel, ninfer, rx480=None):
         lines.append(f"RX480_LINK:{rx480.get('link', '')}")
         lines.append(f"RX480_STATE:{rx480.get('state', '')}")
 
+    if lmx is not None:
+        lines.append(f"LMX_RUNNING:{1 if lmx['running'] else 0}")
+        lines.append(f"LMX_MODEL:{lmx.get('model', '')}")
+        lines.append(f"LMX_VARIANT:{lmx.get('variant', '')}")
+        lines.append(f"LMX_STATE:{lmx.get('state', 'inactivo')}")
+        lines.append(f"LMX_FILE_DONE:{lmx.get('file_done', 0)}")
+        lines.append(f"LMX_FILE_TOTAL:{lmx.get('file_total', 0)}")
+
     gpu_hist(lines, intel, ninfer, rx480)
     text = read_ninfer_log()
     emit_loads(lines, ninfer, text)
@@ -1042,7 +1100,8 @@ def main():
             intel = collect_intel()
             ninfer = collect_ninfer()
             rx480 = collect_rx480()
-            build_dat(intel, ninfer, rx480)
+            lmx = collect_localmaxxer()
+            build_dat(intel, ninfer, rx480, lmx)
         except Exception as e:
             print(f"Error in loop: {e}")
             time.sleep(1)

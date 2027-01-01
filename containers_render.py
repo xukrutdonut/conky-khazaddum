@@ -320,13 +320,13 @@ def render():
         for line in gpu_panel(data, 'NINFER_GPU_UTIL', 'Uso GPU V100:', f' · {gpu_temp}°C'):
             print(line)
 
-    # ══════════ llama.cpp — RX 480 :8081 ══════════
+    # ══════════ stable-diffusion.cpp — RX 480 :8086 ══════════
     print()
-    print("${color4}── llama.cpp — Radeon RX 480 ──${color}")
+    print("${color4}── imagen — Radeon RX 480 ──${color}")
     running = data.get('RX480_RUNNING', '0') == '1'
     if not running:
         print(f"${{color3}}Estado: {data.get('RX480_STATUS', 'unknown')}${{color}}")
-        print("${color1}:8081${color}  ${color3}DETENIDO${color}")
+        print("${color1}:8086${color}  ${color3}DETENIDO${color}")
     else:
         vram_used = float(data.get('RX480_VRAM_USED', '0') or 0)
         vram_total = float(data.get('RX480_VRAM_TOTAL', '0') or 0)
@@ -345,7 +345,7 @@ def render():
         if ctx:
             bits.append(f'ctx {ctx}')
         suffix = f"({', '.join(bits)})" if bits else ''
-        print(f"${{color1}}Estado: ${{color2}}running${{color}}  ${{color1}}:8081${{color}}")
+        print(f"${{color1}}Estado: ${{color2}}running${{color}}  ${{color1}}:8086${{color}}")
         print(f"${{color2}}▶ {short}${{color}} ${{color1}}{suffix}${{color}}")
         if vram_total > 0:
             print(f"${{color1}}VRAM: ${{color2}}{vram_used:.0f}/{vram_total:.0f} MB${{color}}  "
@@ -354,6 +354,27 @@ def render():
         for line in gpu_panel(data, 'RX480_GPU_UTIL', 'Uso GPU RX480:',
                               f' · {gpu_temp:.0f}°C · {gpu_pwr:.0f} W'):
             print(line)
+
+    # ══════════ LocalMaxxer — RX 480 (motor lmx-engine) ══════════
+    print()
+    print("${color4}── LocalMaxxer — RX 480 ──${color}")
+    lmx_run = data.get('LMX_RUNNING', '0') == '1'
+    lmx_state = data.get('LMX_STATE', 'inactivo')
+    lmx_model = data.get('LMX_MODEL', '')
+    lmx_var = data.get('LMX_VARIANT', '')
+    motor = 'activo' if lmx_run else 'parado'
+    if not lmx_model:
+        print(f"${{color3}}Sin modelo: motor {motor}${{color}}")
+    else:
+        fd = data.get('LMX_FILE_DONE', '0')
+        ft = data.get('LMX_FILE_TOTAL', '0')
+        print(f"${{color2}}▶ {lmx_model}{(' ' + lmx_var) if lmx_var else ''}${{color}}")
+        if lmx_state == 'descargando':
+            print(f"${{color1}}descargando${{color}}  fichero {fd}/{ft}  ·  motor {motor}")
+        elif lmx_state == 'listo':
+            print(f"${{color1}}listo${{color}}  ·  motor {motor}")
+        else:
+            print(f"${{color1}}{lmx_state}${{color}}  ·  motor {motor}")
 
     ns_console_section(data)
 
